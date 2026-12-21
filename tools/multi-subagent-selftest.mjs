@@ -26,6 +26,7 @@ import { loadOfficialAcp } from '../lib/acp-loader.mjs'
 import { verifyLocalRequest } from '../lib/http-utils.mjs'
 import { hintTextFor, promptPresetInfo, PROMPT_PRESETS } from '../lib/prompts.mjs'
 import { sanitize } from '../lib/live-log.mjs'
+import { createOutcomeStore } from '../lib/outcomes.mjs'
 import {
   ENGINE_EFFORT_OPTIONS,
   clearSessionOverride,
@@ -176,6 +177,59 @@ check('面板锚点始终留在视口内', () => {
   }
 })
 
+check('右侧子智能体分栏：运行态图标、终止槽（priority 优先于原生）与任务标题显示', () => {
+  assert.ok(client.includes('const SUBAGENT_ACTIVITY_ID = \'subagents\''))
+  assert.ok(client.includes("conversation.session.panel.activity.item.status"))
+  assert.ok(client.includes("conversation.session.panel.activity.item.actions"))
+  assert.ok(client.includes('priority: -10'), 'DSH 的 slot 是数值越小越优先：遮盖原生 priority 0 必须用负数')
+  assert.ok(client.includes('key: SUBAGENT_ACTIVITY_ID'))
+  assert.equal((client.match(/key: SUBAGENT_ACTIVITY_ID, priority: -10/g) || []).length, 2, 'status 与 actions 两个槽都要显式压过原生默认优先级')
+  assert.ok(client.includes('agy-subagent-run'))
+  assert.ok(client.includes('data-agy-run-indicator'))
+  assert.ok(client.includes('data-agy-status'))
+  const statusBaseStart = client.indexOf('      const base = {')
+  const statusBaseEnd = client.indexOf('      }', statusBaseStart)
+  assert.ok(statusBaseStart > 0 && statusBaseEnd > statusBaseStart, '未找到状态图标的 SVG 公共属性')
+  assert.ok(client.slice(statusBaseStart, statusBaseEnd).includes("fill: 'none'"), '非运行态 SVG 必须 fill=false，否则圆会被默认黑色填满')
+  assert.ok(client.includes('agy-subagent-stop'))
+  assert.ok(client.includes('pointer-events: none;'), '悬停前隐藏的终止按钮不能拦截点击')
+  assert.ok(client.includes('确认终止'))
+  assert.ok(client.includes("body: JSON.stringify({ action: 'kill', id: run.id, sid: typeof run.sid === 'string' ? run.sid : '' })"))
+  assert.ok(client.includes('run.title || run.name || run.id'), '输入框运行列表应优先显示任务标题')
+  assert.ok(client.includes("inject: ['slots']"), '顶层 inject 仍只依赖 slots，其他服务惰性读取')
+  assert.ok(client.includes("ctx.get('sessions', false)"))
+  assert.ok(client.includes("ctx.get('sidebarRight', false)"))
+  assert.ok(client.includes('prefers-reduced-motion'))
+  assert.ok(client.includes('dsh-resource://subagentchat/session/'))
+  assert.ok(client.includes('sameOutcomes'))
+  assert.ok(client.includes('outcome?.status ?? status'))
+  assert.ok(client.includes("'data-agy-status': shownStatus"))
+  assert.ok(client.includes('Array.isArray(value.outcomes) ? value.outcomes : liveRunsSnapshot.outcomes'))
+  assert.ok(!client.includes("color: var(--dsw-alias-state-business-primary, #4d6bfe)"), '运行环应与后台任务图标同色（tertiary）')
+})
+
+check('同步任务补写 subagent/catalog，终态结果持久化并随 /runs 下发', () => {
+  const host = readFileSync(join(root, 'index.js'), 'utf8')
+  const delegateSource = readFileSync(join(root, 'lib', 'delegate.mjs'), 'utf8')
+  const routesSource = readFileSync(join(root, 'lib', 'routes.mjs'), 'utf8')
+  assert.ok(delegateSource.includes('ensureBlockingCatalogEntry'))
+  assert.ok(delegateSource.includes("session.append('subagent/catalog', {"))
+  assert.ok(delegateSource.includes('version: 3,'))
+  assert.ok(delegateSource.includes("mode: 'external',"))
+  assert.ok(delegateSource.includes('await ensureBlockingCatalogEntry('))
+  assert.ok(delegateSource.includes('runs?.finish?.(id, status,'))
+  assert.ok(delegateSource.includes("finishRunOutcome(dshRun, 'done')"))
+  assert.ok(delegateSource.includes("finishRunOutcome(dshRun, 'failed')"))
+  assert.ok(delegateSource.includes("finishRunOutcome(dshRun, 'canceled')"))
+  assert.ok(host.includes('createOutcomeStore'))
+  assert.ok(host.includes('finish(id, status, meta = {})'))
+  assert.ok(host.includes('listOutcomes(sid = \'\')'))
+  assert.ok(host.includes("recordCanceled(run)"))
+  assert.ok(routesSource.includes('listOutcomes'))
+  assert.ok(routesSource.includes('outcomes,'))
+  assert.ok(pkg.files.includes('lib/outcomes.mjs'), '新模块必须进 npm 发布文件清单')
+})
+
 check('首次实际写入分类补丁后，客户端收到重启标志并明确提示', () => {
   const host = readFileSync(join(root, 'index.js'), 'utf8')
   assert.ok(host.includes("Symbol.for('dsh-multi-subagent.uiPatchRestartRequired')"))
@@ -187,6 +241,8 @@ check('首次实际写入分类补丁后，客户端收到重启标志并明确�
   assert.ok(client.includes('子代理分类补丁已写入，需要完全重启 DSH 才生效。'))
   assert.ok(client.includes('uiPatchNoticeAcknowledged'))
   assert.ok(client.includes("ReactDOM.createPortal(restartNotice, document.body)"))
+  assert.ok(client.includes("top: 'max(16px, var(--dsh-frame-overlay-top, 16px))'"))
+  assert.ok(client.includes("WebkitAppRegion: 'no-drag'"))
 })
 
 check('CLI 模型 ID 支持 [1M] 后缀，effort 允许 Codex 的 max/minimal', () => {
@@ -772,6 +828,12 @@ await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 p
     list: (sid) => runs.filter((run) => run.id === 'run-a' && (sid === '' || run.sid === sid)),
     locate: (callId, sid) => lookupRuns.find((run) => run.callId === callId && run.sid === sid),
     offsets: () => lookupRuns.map((run) => run.liveOffset),
+    listOutcomes: (sid) => (sid === '' || sid === 'sess-a'
+      ? [{
+          id: 'run-done', sid: 'sess-a', status: 'done', title: '已完成', name: 'agy-done',
+          engine: 'codex', mode: 'blocking', endedAt: 99, promptHead: 'must-not-leak',
+        }]
+      : []),
   }
   const global = {
     enabled: true, engine: 'codex', permission: 'allow', models: [],
@@ -851,6 +913,10 @@ await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 p
     assert.equal(list.body.runs.length, 1)
     assert.equal(list.body.runs[0].id, 'run-a')
     assert.equal(list.body.runs[0].promptHead, undefined)
+    assert.equal(list.body.outcomes.length, 1)
+    assert.equal(list.body.outcomes[0].id, 'run-done')
+    assert.equal(list.body.outcomes[0].status, 'done')
+    assert.equal(list.body.outcomes[0].promptHead, undefined, 'outcomes 也要白名单裁剪')
 
     const state = await call(handlers[STATE_PATH], '/api/dsh-multi-subagent/state?sid=sess-a')
     assert.equal(state.body.ok, true)
@@ -937,6 +1003,73 @@ await checkAsync('HTTP 路由：未实际写入分类补丁时不提示重启', 
     assert.equal(body.uiPatchRestartRequired, false)
   } finally {
     dispose?.()
+  }
+})
+
+await checkAsync('outcome store：持久化、损坏容错、首次终局锁定与上限淘汰', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-outcomes-'))
+  try {
+    const file = join(dir, 'outcomes.json')
+    const store = createOutcomeStore({ file, log: { warn() {} }, limit: 3, now: () => 1000 })
+    assert.equal(store.finish('a', 'done', { sid: 's1', title: 'A', name: 'agy-a', engine: 'codex', mode: 'blocking', endedAt: 1 }), true)
+    assert.equal(store.finish('a', 'failed', { sid: 's1' }), false, '首次终局锁定')
+    store.finish('b', 'failed', { sid: 's1', title: 'B', endedAt: 2 })
+    store.finish('c', 'canceled', { sid: 's2', title: 'C', endedAt: 3 })
+    store.finish('d', 'done', { sid: 's2', title: 'D', endedAt: 4 })
+    assert.equal(store.size, 3)
+    assert.deepEqual(store.list().map((entry) => entry.id).sort(), ['b', 'c', 'd'])
+    assert.equal(store.get('a'), undefined, '超上限时淘汰最早的终局')
+    assert.equal(store.list('s2').length, 2)
+
+    const loaded = createOutcomeStore({ file })
+    assert.equal(loaded.size, 3)
+    assert.deepEqual(loaded.list('s1').map((entry) => entry.id), ['b'])
+    assert.equal(loaded.get('b').status, 'failed')
+
+    writeFileSync(file, '{not json')
+    const broken = createOutcomeStore({ file, log: { warn() {} } })
+    assert.equal(broken.size, 0, '损坏文件不应抛错或带入脏记录')
+    assert.equal(broken.finish('x', 'canceled', { sid: 's' }), true)
+    assert.ok(readFileSync(file, 'utf8').includes('"x"'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('createRuns：终态跨重启、手动终止立即记录且幂等', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-runs-outcomes-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  try {
+    const { createRuns } = await import('../index.js')
+    const runs = createRuns({ warn() {}, info() {} })
+    const activation = (id) => ({ childId: id, name: `agy-${id}`, dispose: async () => {}, result: new Promise(() => {}) })
+
+    runs.add(activation('done-1'), 's1', 'call-1', { title: '完成一', engine: 'codex', mode: 'blocking' })
+    assert.equal(runs.finish('done-1', 'done'), true)
+    assert.equal(runs.finish('done-1', 'failed'), false)
+    assert.equal(runs.list('s1').length, 0)
+    assert.equal(runs.listOutcomes('s1')[0].status, 'done')
+    assert.equal(runs.listOutcomes('s1')[0].title, '完成一')
+    assert.equal(runs.listOutcomes('other').length, 0)
+
+    runs.add(activation('kill-1'), 's1', 'call-2', { title: '终止一', engine: 'codex', mode: 'blocking' })
+    assert.equal(runs.killById('kill-1', 's1').found, true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(runs.listOutcomes('s1').find((entry) => entry.id === 'kill-1').status, 'canceled')
+    assert.equal(runs.finish('kill-1', 'done'), false, '手动终止后晚到的 done 不能覆盖')
+
+    runs.add(activation('clear-1'), 's1', 'call-3', { title: '卸载时仍在跑', engine: 'codex', mode: 'async' })
+    runs.clear()
+    assert.equal(runs.listOutcomes('s1').find((entry) => entry.id === 'clear-1').status, 'canceled')
+
+    const reloaded = createRuns({ warn() {}, info() {} })
+    assert.deepEqual(reloaded.listOutcomes('s1').map((entry) => entry.id).sort(), ['clear-1', 'done-1', 'kill-1'])
+    assert.equal(reloaded.listOutcomes('s1').find((entry) => entry.id === 'done-1').status, 'done')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

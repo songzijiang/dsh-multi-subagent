@@ -52,7 +52,14 @@
 - `ext_subagent_status(run?, lines?)`：只读查询后台运行进度（标题、引擎、耗时、工具次数、token 用量与最近事件）；不启动、不终止、不改设置。
 - `ext_subagent_reply(questionId, answer)`：主 agent 回答子代理运行中提出的问题（见下一节）。
 - 开关关闭时上列工具都从模型上下文隐藏；若历史调用硬调会被 guard 拦下并交回主会话。失败（未开启、CLI 缺失、运行失败）不会自动改跑本地模型，结果里会说明原因。
-- `title` 传不超过 20 字的任务短名，不加工具名前缀或引号。旧会话中形如 `agy调用中：“…”` 的长标题仍会被展示层规整。
+- `title` 传不超过 20 字的任务短名，不加工具名前缀或引号。旧会话中形如 `agy调用中：“…”` 的长标题仍会被展示层规整。后台任务的这个标题也会显示在右侧「子智能体」分栏与输入框的运行中列表里。
+
+## 右侧「子智能体」分栏
+
+- **同步与后台外部任务都会出现在右侧「子智能体」分栏**，并显示 `title` 任务短名。后台（`delivery: parent`）任务由 DSH core 写 catalog 并接收引擎前缀 + ASCII slug + 随机短后缀的合法名称（如 `agy-fix-login-a1b2c3`）；同步等结果（`delivery: caller`）的任务启动成功后由本插件按 0.3.0-rc.3 的 v3 `subagent/catalog` schema 补写一条 external 记录（同 childId 已存在则跳过，失败不影响同步结果）。纯中文标题的 model-facing 地址是引擎前缀 + 随机后缀（如 `agy-abcd12`）；工具结果的结构化 `name` 仍是 DSH 的 `activation.name`。
+- **图标与后台任务（background-jobs）一致**：进行中是旋转环，完成（`completed` 且有文字输出）是绿色 ✓，失败（异常、非完成结束、超时、完成但无文字）是红色 ×，手动终止/取消是灰色斜线圆；没有终态记录的历史 external 条目仍显示原生空闲横杠。终态按 run id 记在 `$DSH_HOME/antigravity-subagent-outcomes.json`（只保留最近 300 条、原子写入），DSH 重启后仍能显示；`/runs` GET 同时返回 active `runs` 与 `outcomes`（含 count 上限与白名单裁剪）。
+- 行尾的「终止」按钮平时悬停才出现：第一次点击变成红色「确认终止」，再点一次才调用 `/api/dsh-multi-subagent/runs` 的 kill；移开指针、失焦或 4 秒无操作自动取消确认。终止中/失败有就地状态，run 结束后按钮消失。输入框面板的运行中列表也优先显示任务标题。
+- 这是对 DSH 0.3.0-rc.3 公开 keyed slot 与 `subagent/catalog` 事件的补充，不改 DSH 安装文件。原生 projection 里 external 条目仍是 `inactive`，因此同步/后台外部任务在右侧面板的排序、自动折叠与顶栏会话岛计数仍按原生规则（可能不置顶、不点亮会话岛、不显示已跑时长）；图标和终止按钮来自本插件。本地子代理保留原生「在右侧栏打开」箭头，不由本插件接管终止。
 
 ## 子代理问主 agent（ask_main_agent）
 
@@ -90,7 +97,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 ## 运行时与数据
 
-- 宿主 `apply` 会把 shim 及其依赖展开到 `$DSH_HOME/antigravity-runtime/`；provider 的 `args` 在激活时用 `DSH_HOME` 拼路径，所以 npm / link 两种安装方式都不依赖仓库路径。
+- 宿主 `apply` 会把 shim 及其依赖展开到 `$DSH_HOME/antigravity-runtime/`；provider 的 `args` 在激活时用 `DSH_HOME` 拼路径，所以 npm / link 两种安装方式都不依赖仓库路径。外部子代理的终态历史保存在 `$DSH_HOME/antigravity-subagent-outcomes.json`。
 - 设置是全局一份 + 每会话副本：会话首次读取时固定，之后别的会话改全局不影响它。`POST /api/dsh-multi-subagent/state` 的修改会写入全局，并同步当前会话副本。
 - 前端数据面：`/api/dsh-multi-subagent/state`、`/runs`、`/events`、`/quota`（仅 agy 使用）。
 - 实时日志默认写 `$DSH_HOME/antigravity-live.log`（脱敏后落盘，超过 2MB 滚动保留尾部 1MB）；原始 ACP 报文日志 `acpLog` 默认关闭。日志、设置与会话映射文件在 POSIX 下以 0600 创建。

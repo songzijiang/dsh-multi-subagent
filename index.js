@@ -22,6 +22,7 @@ import { createSubagentTools } from './lib/delegate.mjs'
 import { createDisclosure } from './lib/gate.mjs'
 import { ASK_MCP_PATH, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
 import { mountWebServerRoutes } from './lib/http-utils.mjs'
+import { createOutcomeStore } from './lib/outcomes.mjs'
 import { setCliQuotaLogger } from './lib/cli-quota.mjs'
 import { setModelLogger } from './lib/cli-models.mjs'
 import { setQuotaLogger } from './lib/quota.mjs'
@@ -178,7 +179,7 @@ function createStore(log, onUpdate) {
  * 运行中的 activation 表：手动终止入口，DSH 卸载时统一清理。
  * killed 集合独立于 map，避免 dispose 已删除条目后 settle 回调误判为普通失败。
  */
-function createRuns(log) {
+export function createRuns(log) {
   const runs = new Map()
   const pending = new Map()
   const killed = new Set()
@@ -188,6 +189,26 @@ function createRuns(log) {
   const RECENT_TTL_MS = 60 * 60 * 1000
   let seq = 0
   let pendingSeq = 0
+
+  // 终态历史跨重启保留，右侧面板才能把已完成/失败/终止的任务画成对应图标。
+  let outcomeFile
+  try {
+    outcomeFile = join(dirname(settingsPath()), 'antigravity-subagent-outcomes.json')
+  } catch {
+    outcomeFile = undefined
+  }
+  const outcomes = createOutcomeStore({ file: outcomeFile, log })
+
+  const recordCanceled = (run) => {
+    if (!run || typeof run.id !== 'string' || run.id === '') return
+    outcomes.finish(run.id, 'canceled', {
+      sid: run.sid,
+      title: run.title,
+      name: run.name,
+      engine: run.engine,
+      mode: run.mode,
+    })
+  }
 
   const remember = (run) => {
     if (!run || typeof run !== 'object') return
@@ -220,6 +241,8 @@ function createRuns(log) {
     } catch (error) {
       log?.warn?.(`终止运行失败：${messageOf(error)}`)
     }
+    // 手动终止的终局已确定：在从 active 表移除前写入，下一次轮询不会空窗闪回灰横杠。
+    recordCanceled(run)
     runs.delete(id)
     remember(run)
     // 不能在这里清 killed：delegate 的 await 恢复后还要 consumeKilled(id) 判断
@@ -330,6 +353,30 @@ function createRuns(log) {
         runTag: run.runTag,
       }))
     },
+    /**
+     * 记录终态。首次终局锁定：同一 run id 后续再写（例如 dispose 与 delegate settle 交叉）被忽略。
+     * 同时把仍留在 active 表里的同一 run 摘除，避免下一次轮询还把它当 running。
+     */
+    finish(id, status, meta = {}) {
+      if (typeof id !== 'string' || id === '') return false
+      const run = runs.get(id)
+      const source = run ?? {}
+      const accepted = outcomes.finish(id, status, {
+        sid: typeof meta.sid === 'string' ? meta.sid : source.sid,
+        title: typeof meta.title === 'string' ? meta.title : source.title,
+        name: typeof meta.name === 'string' ? meta.name : source.name,
+        engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
+        mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
+      })
+      if (run !== undefined) {
+        remember(run)
+        runs.delete(id)
+      }
+      return accepted
+    },
+    listOutcomes(sid = '') {
+      return outcomes.list(sid)
+    },
     consumeKilled(id) {
       if (typeof id !== 'string' || !killed.has(id)) return false
       killed.delete(id)
@@ -364,6 +411,7 @@ function createRuns(log) {
       pending.clear()
       for (const run of runs.values()) {
         killed.add(run.id)
+        recordCanceled(run)
         try {
           void run.activation?.dispose?.()
         } catch {

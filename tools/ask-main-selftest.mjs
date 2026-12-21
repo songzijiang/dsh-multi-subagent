@@ -16,7 +16,7 @@ process.env.DSH_HOME = testHome
 process.env.ANTIGRAVITY_LIVE_LOG = join(testHome, 'live.log')
 
 const { createAskHub, ASK_TOOL, ASK_TOOL_NAME, MAX_QUESTION_CHARS, questionNoticeText } = await import('../lib/ask-main.mjs')
-const { createSubagentTools } = await import('../lib/delegate.mjs')
+const { buildExternalLabel, buildExternalName, createSubagentTools } = await import('../lib/delegate.mjs')
 const { REPLY_TOOL_NAME } = await import('../lib/identity.mjs')
 const {
   askConfigPath,
@@ -39,14 +39,27 @@ async function check(name, body) {
 
 function fakeAgent(sid) {
   const steered = []
+  const appended = []
+  const events = []
   return {
     agent: {
-      session: { header: { id: sid } },
+      session: {
+        header: { id: sid },
+        snapshotEvents: () => events.slice(),
+        append(type, data) {
+          const event = { type, data: { ...data } }
+          events.push(event)
+          appended.push(event)
+          return event
+        },
+      },
       steer(message) {
         steered.push(message)
       },
     },
     steered,
+    appended,
+    events,
   }
 }
 
@@ -62,13 +75,15 @@ function deferred() {
 
 function makeFakeRuns() {
   const entries = new Map()
+  const outcomes = new Map()
   let seq = 0
   return {
     entries,
+    outcomes,
     reserve: () => ({ isCancelled: () => false, release() {} }),
     hasActive: () => entries.size > 0,
     add(activation, sid, callId, meta) {
-      const id = activation?.name ?? `run-${++seq}`
+      const id = activation?.childId ?? activation?.name ?? `run-${++seq}`
       entries.set(id, {
         id,
         name: activation?.name ?? id,
@@ -82,6 +97,21 @@ function makeFakeRuns() {
     },
     get: (id) => entries.get(id),
     remove: (id) => entries.delete(id),
+    finish(id, status, meta = {}) {
+      if (outcomes.has(id)) return false
+      const run = entries.get(id)
+      outcomes.set(id, {
+        id,
+        status,
+        sid: meta.sid ?? run?.sid ?? '',
+        title: meta.title ?? run?.title ?? '',
+        name: meta.name ?? run?.name ?? '',
+        engine: meta.engine ?? run?.engine ?? '',
+        mode: meta.mode ?? run?.mode ?? '',
+      })
+      entries.delete(id)
+      return true
+    },
     consumeKilled: () => false,
   }
 }
@@ -301,7 +331,7 @@ await check('阻塞全流程：ext_subagent 返回 question → ext_subagent_rep
   const result = deferred()
   let activationOptions
   let disposed = false
-  const activation = { name: 'fake-blocking-run', result: result.promise, dispose: async () => { disposed = true } }
+  const activation = { childId: 'child-block', name: 'fake-blocking-run', result: result.promise, dispose: async () => { disposed = true } }
   const subagents = {
     startActivation: async (options) => {
       activationOptions = options
@@ -323,12 +353,24 @@ await check('阻塞全流程：ext_subagent 返回 question → ext_subagent_rep
     await waitFor(() => hub.inspect().runs[0]?.waiting === true, '阻塞等待登记 waiter')
     const askId = hub.inspect().runs[0].id
     assert.equal(activationOptions.delivery, 'caller')
+    assert.equal(activationOptions.label, '阻塞任务')
+    assert.equal(activationOptions.name, undefined, 'caller 投递不能带 name（core 不支持）')
     assert.ok(readSessionOverride() === undefined, '启动后 override 应被清掉')
+    assert.equal(parent.appended.length, 1, '同步任务应补写一条 subagent/catalog')
+    const catalog = parent.appended[0]
+    assert.equal(catalog.type, 'subagent/catalog')
+    assert.deepEqual(Object.keys(catalog.data).sort(), ['childCreatedAt', 'childId', 'label', 'mode', 'name', 'version'])
+    assert.equal(catalog.data.version, 3)
+    assert.equal(catalog.data.childId, 'child-block')
+    assert.equal(catalog.data.mode, 'external')
+    assert.equal(catalog.data.label, '阻塞任务')
+    assert.match(catalog.data.name, /^codex-[a-f0-9]{6}$/)
     const q1Promise = hub.question(askId, '选 A 还是 B？')
     const questionResult = await first
     assert.equal(questionResult.kind, 'question')
     assert.equal(questionResult.ok, true)
     assert.equal(questionResult.name, 'fake-blocking-run')
+    assert.equal(runs.outcomes.has('child-block'), false, '提问/运行中不能记终态')
     assert.match(questionResult.summary, /选 A 还是 B/)
     assert.match(questionResult.summary, /ext_subagent_reply/)
     assert.equal(parent.steered.length, 0, '阻塞模式的提问直接作为工具结果返回，不应再注入消息')
@@ -352,6 +394,8 @@ await check('阻塞全流程：ext_subagent 返回 question → ext_subagent_rep
     assert.equal(final.engine, 'codex')
     assert.equal(parent.steered.length, 0, '正常工具结果路径不应再发兜底通知')
     assert.equal(runs.entries.size, 0)
+    assert.equal(runs.outcomes.get('child-block')?.status, 'done')
+    assert.equal(runs.outcomes.get('child-block')?.title, '阻塞任务')
     assert.equal(hub.inspect().runs.length, 0)
   } finally {
     hub.dispose()
@@ -395,6 +439,7 @@ await check('后台全流程：无 waiter 时用 steer 注入提问，reply 立�
     assert.equal(parent.steered.length, 1, 'reply 在后台模式下不应再注入消息')
     result.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '后台最终结果' }] })
     await waitFor(() => runs.entries.size === 0 && hub.inspect().runs.length === 0, '后台运行结算并清理')
+    assert.equal(runs.outcomes.get('fake-async-run')?.status, 'done')
     assert.equal(parent.steered.length, 1)
   } finally {
     hub.dispose()
@@ -468,6 +513,120 @@ await check('reply 的错误输入返回可读失败且不影响通道', async (
     assert.equal(await q, '简洁回答')
   } finally {
     hub.dispose()
+  }
+})
+
+await check('外部子代理显示名与 agent name：中文、混排、超长、特殊字符、引擎前缀', async () => {
+  const nameRe = /^[a-z][a-z0-9-]{0,31}$/
+  assert.equal(buildExternalLabel('  修复\n登录  ', 'Antigravity'), '修复 登录')
+  assert.equal(buildExternalLabel('', 'Antigravity'), 'Antigravity')
+  assert.equal(buildExternalLabel('   ', ''), 'subagent')
+  assert.equal(Array.from(buildExternalLabel('长'.repeat(80), 'X')).length, 40)
+  assert.ok(buildExternalLabel('长'.repeat(80), 'X').endsWith('…'))
+  assert.equal(buildExternalName('antigravity', '只有中文', 'AbCd12'), 'agy-abcd12')
+  assert.equal(buildExternalName('codex', '修复 Login Bug!', 'a1b2c3'), 'codex-login-bug-a1b2c3')
+  for (const [engine, title] of [
+    ['antigravity', '只有中文'],
+    ['codex', 'Very Long '.repeat(10)],
+    ['claude', 'lead'],
+    ['antigravity', 'API/CLI 修复（第三轮）'],
+    ['unknown', 'x'],
+  ]) {
+    const name = buildExternalName(engine, title, 'abcdef')
+    assert.ok(nameRe.test(name), `非法 agent name：${name}`)
+    assert.ok(name.length <= 32)
+    assert.notEqual(name, 'lead')
+  }
+  assert.match(buildExternalName('antigravity', 'x', '!!!'), nameRe, '非法 entropy 也要产出合法名字')
+  assert.notEqual(buildExternalName('antigravity', 'x', '000001'), buildExternalName('antigravity', 'x', '000002'))
+})
+
+await check('后台外部子代理：label=任务名，name=合法短名，同名冲突换后缀重试且不提前清覆盖文件', async () => {
+  const parent = fakeAgent('sid-name-retry')
+  const runs = makeFakeRuns()
+  const result = deferred()
+  const seen = []
+  const overridesDuringStart = []
+  const subagents = {
+    startActivation: async (options) => {
+      seen.push(options)
+      overridesDuringStart.push(readSessionOverride())
+      if (seen.length === 1) {
+        const error = new Error('agent name is already used by another subagent you created; choose another name')
+        error.code = 'DUPLICATE_AGENT_NAME'
+        throw error
+      }
+      return { name: options.name, result: result.promise, dispose: async () => {} }
+    },
+  }
+  const state = { enabled: true, engine: 'codex', permission: 'reject', model: 'follow', codexModel: 'follow', codexEffort: 'follow', claudeModel: 'follow', claudeEffort: 'follow', promptPreset: 'balanced', customPrompt: '' }
+  const tools = createSubagentTools({
+    getSubagents: () => subagents,
+    store: { forSession: () => state, addUsage() {} },
+    runs,
+    log: {},
+    refreshQuota: false,
+  })
+  try {
+    const exec = { agent: parent.agent, callId: 'call-name-retry', signal: new AbortController().signal }
+    const started = await tools.tool.execute({ title: '  Repair   Login \n flow  ', prompt: '后台做一件事', background: true }, exec)
+    assert.equal(started.kind, 'activation')
+    assert.equal(seen.length, 2, '同名冲突后应重试一次')
+    for (const options of seen) {
+      assert.equal(options.delivery, 'parent')
+      assert.equal(options.label, 'Repair Login flow')
+      assert.match(options.name, /^codex-repair-login-flow-[a-f0-9]{6}$/)
+    }
+    assert.notEqual(seen[0].name, seen[1].name, '重试必须换一个后缀')
+    assert.equal(started.name, seen[1].name, '结构化 name 仍是 DSH core 的 activation.name')
+    assert.match(started.summary, /Repair Login flow/)
+    assert.ok(started.summary.includes(seen[1].name))
+    for (const override of overridesDuringStart) assert.equal(override?.enabled, true, '重试期间会话覆盖文件必须仍然存在')
+    assert.equal(readSessionOverride(), undefined, '启动结束后覆盖文件应被清掉')
+    const entry = [...runs.entries.values()][0]
+    assert.equal(entry.title, 'Repair Login flow', '面板用的运行记录标题要规整成单行任务名')
+    assert.equal(entry.name, seen[1].name)
+    result.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'done' }] })
+    await waitFor(() => runs.entries.size === 0, '后台运行结算清理')
+  } finally {
+    clearSessionOverride()
+    result.resolve({ stopReason: 'aborted', output: [] })
+  }
+})
+
+await check('同步终态归类：无文本/异常→failed，aborted→canceled，并继续补写 catalog', async () => {
+  const state = { enabled: true, engine: 'codex', permission: 'reject', model: 'follow', codexModel: 'follow', codexEffort: 'follow', claudeModel: 'follow', claudeEffort: 'follow', promptPreset: 'balanced', customPrompt: '' }
+  const cases = [
+    { tag: 'empty', makeResult: () => Promise.resolve({ stopReason: 'completed', output: [] }), expected: 'failed', kind: 'handoff' },
+    { tag: 'aborted', makeResult: () => Promise.resolve({ stopReason: 'aborted', output: [] }), expected: 'canceled', kind: 'cancelled' },
+    { tag: 'reject', makeResult: () => Promise.reject(new Error('boom')), expected: 'failed', kind: 'handoff' },
+  ]
+  for (const item of cases) {
+    const parent = fakeAgent(`sid-${item.tag}`)
+    const runs = makeFakeRuns()
+    const childId = `child-${item.tag}`
+    const tools = createSubagentTools({
+      getSubagents: () => ({
+        startActivation: async (options) => ({
+          childId,
+          name: options.name ?? `agent-${item.tag}`,
+          result: item.makeResult(),
+          dispose: async () => {},
+        }),
+      }),
+      store: { forSession: () => state, addUsage() {} },
+      runs,
+      log: {},
+      refreshQuota: false,
+    })
+    const result = await tools.tool.execute(
+      { title: `终态归类 ${item.tag}`, prompt: '做一件事' },
+      { agent: parent.agent, callId: `call-${item.tag}`, signal: new AbortController().signal },
+    )
+    assert.equal(result.kind, item.kind, item.tag)
+    assert.equal(runs.outcomes.get(childId)?.status, item.expected, item.tag)
+    assert.equal(parent.appended.length, 1, `${item.tag}: 同步任务仍要有 catalog 行`)
+    assert.equal(parent.appended[0].data.childId, childId)
   }
 })
 
