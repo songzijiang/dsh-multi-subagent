@@ -339,6 +339,7 @@ await check('阻塞全流程：ext_subagent 返回 question → ext_subagent_rep
     },
   }
   const state = { enabled: true, engine: 'codex', permission: 'reject', model: 'follow', codexModel: 'follow', codexEffort: 'follow', claudeModel: 'follow', claudeEffort: 'follow', promptPreset: 'balanced', customPrompt: '' }
+  const noPreflight = { ensure: async () => ({ ran: false }) }
   const tools = createSubagentTools({
     getSubagents: () => subagents,
     store: { forSession: () => state, addUsage() {} },
@@ -346,6 +347,7 @@ await check('阻塞全流程：ext_subagent 返回 question → ext_subagent_rep
     log: {},
     hub,
     refreshQuota: false,
+    preflight: noPreflight,
   })
   try {
     const exec = { agent: parent.agent, callId: 'call-block', signal: new AbortController().signal }
@@ -420,6 +422,7 @@ await check('后台全流程：无 waiter 时用 steer 注入提问，reply 立�
     log: {},
     hub,
     refreshQuota: false,
+    preflight: { ensure: async () => ({ ran: false }) },
   })
   try {
     const exec = { agent: parent.agent, callId: 'call-async', signal: new AbortController().signal }
@@ -461,6 +464,7 @@ await check('阻塞返回问题后没人再等结果：子代理自行结束时�
     log: {},
     hub,
     refreshQuota: false,
+    preflight: { ensure: async () => ({ ran: false }) },
   })
   try {
     const exec = { agent: parent.agent, callId: 'call-orphan', signal: new AbortController().signal }
@@ -494,6 +498,7 @@ await check('reply 的错误输入返回可读失败且不影响通道', async (
     log: {},
     hub,
     refreshQuota: false,
+    preflight: { ensure: async () => ({ ran: false }) },
   })
   try {
     const exec = { agent: parent.agent, callId: 'x', signal: new AbortController().signal }
@@ -566,6 +571,7 @@ await check('后台外部子代理：label=任务名，name=合法短名，同�
     runs,
     log: {},
     refreshQuota: false,
+    preflight: { ensure: async () => ({ ran: false }) },
   })
   try {
     const exec = { agent: parent.agent, callId: 'call-name-retry', signal: new AbortController().signal }
@@ -618,6 +624,7 @@ await check('同步终态归类：无文本/异常→failed，aborted→canceled
       runs,
       log: {},
       refreshQuota: false,
+      preflight: { ensure: async () => ({ ran: false }) },
     })
     const result = await tools.tool.execute(
       { title: `终态归类 ${item.tag}`, prompt: '做一件事' },
@@ -647,6 +654,7 @@ await check('provider 未注册：明确提示缺少 ACP 包，不启动子代�
     runs: makeFakeRuns(),
     log: { warn: (message) => warnings.push(String(message)), info() {} },
     refreshQuota: false,
+    preflight: { ensure: async () => ({ ran: false }) },
   })
   clearSessionOverride()
   try {
@@ -680,6 +688,7 @@ await check('startActivation 报 provider 未注册：保留原始错误并补�
     runs: makeFakeRuns(),
     log: {},
     refreshQuota: false,
+    preflight: { ensure: async () => ({ ran: false }) },
   })
   clearSessionOverride()
   try {

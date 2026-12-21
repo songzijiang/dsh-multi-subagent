@@ -21,8 +21,10 @@ import { createAskHub } from './lib/ask-main.mjs'
 import { createSubagentTools } from './lib/delegate.mjs'
 import { createDisclosure } from './lib/gate.mjs'
 import { ASK_MCP_PATH, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
+import { sanitize } from './lib/live-log.mjs'
 import { mountWebServerRoutes } from './lib/http-utils.mjs'
 import { createOutcomeStore } from './lib/outcomes.mjs'
+import { createPreflight, RUNTIME_FILES } from './lib/preflight.mjs'
 import { setCliQuotaLogger } from './lib/cli-quota.mjs'
 import { setModelLogger } from './lib/cli-models.mjs'
 import { setQuotaLogger } from './lib/quota.mjs'
@@ -135,9 +137,11 @@ function createStore(log, onUpdate) {
           }
           sessions.set(sid, merged)
         }
-      } else {
+      } else if (Object.keys(next).some((key) => SESSION_KEYS.has(key))) {
         // 全局改动：丢掉所有会话快照，下次读取时按新的全局值重建。
         // 不这么做的话，已 attach 的会话会被 attach 那一刻的旧快照锁死，开关等于没改。
+        // 只有会话级字段才需要清；在新建会话页改 acpLog / models 这类全局字段时
+        // 不能把所有在线会话的独立快照一起清掉。
         sessions.clear()
       }
       // 开关变化要立刻对在线会话生效：披露层在这里被叫醒。
@@ -430,8 +434,6 @@ export function createRuns(log) {
  * 所以插件装在哪里都不影响 provider 找到 shim；这里在启动时把 shim 及其两个相对依赖
  * 复制过去（内容相同就跳过），保证首次调用前文件就绪。
  */
-const RUNTIME_FILES = ['shim.mjs', 'shim-cli.mjs', 'engines.mjs', 'settings.mjs', 'live-log.mjs', 'ask-inject.mjs', 'identity.mjs']
-
 function prepareRuntime(log) {
   try {
     const sourceDir = join(dirname(fileURLToPath(import.meta.url)), 'lib')
@@ -481,12 +483,14 @@ export function apply(ctx, config = {}) {
   const fileLog = createFileLog()
   const log = {
     info: (message) => {
-      ctx.logger?.info?.(`[multi-subagent] ${message}`)
-      fileLog(`INFO ${message}`)
+      const safe = sanitize(String(message ?? ''))
+      ctx.logger?.info?.(`[multi-subagent] ${safe}`)
+      fileLog(`INFO ${safe}`)
     },
     warn: (message) => {
-      ctx.logger?.warn?.(`[multi-subagent] ${message}`)
-      fileLog(`WARN ${message}`)
+      const safe = sanitize(String(message ?? ''))
+      ctx.logger?.warn?.(`[multi-subagent] ${safe}`)
+      fileLog(`WARN ${safe}`)
     },
   }
 
@@ -550,9 +554,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  const preflight = createPreflight({ log })
+
   let toolState = 'unknown'
   try {
-    const tools = createSubagentTools({ getSubagents, store, runs, log, hub: askHub })
+    const tools = createSubagentTools({ getSubagents, store, runs, log, hub: askHub, preflight })
     const disposeTool = ctx.tools.register(tools.tool)
     if (typeof disposeTool === 'function') disposers.push(disposeTool)
     const disposeReply = ctx.tools.register(tools.replyTool)

@@ -37,7 +37,7 @@
 | `claude` | Claude Code | `claude`（PATH）或 `ANTIGRAVITY_CLAUDE` | `claude -p --output-format stream-json` |
 
 - 三个引擎共用工具、开关、权限设置和实时进度卡片；模型与思考强度按引擎分别记住（`model` 对应 agy，`codexModel`/`codexEffort` 与 `claudeModel`/`claudeEffort` 对应另两个引擎）。
-- 权限：面板里是「仅审阅 / 文件操作」两档，对应 `reject` / `allow`；**默认 `reject`**（Antigravity 取消工具授权请求，Codex 只读沙箱 / Claude `dontAsk`），只有显式选择「文件操作」才会映射为 Codex `--dangerously-bypass-approvals-and-sandbox` / Claude `bypassPermissions`（无确认执行，危险）。未知/缺失的权限值一律按 `reject`。
+- 权限：面板里是「仅审阅 / 文件操作」两档，对应 `reject` / `allow`；**当前默认开启开关（`enabled: true`）且默认权限为 `allow`（文件操作）**，新装用户无需手动开开关即可委派。**安全提醒**：`allow` 下 Antigravity 会放行工具授权请求，Codex 映射为 `--dangerously-bypass-approvals-and-sandbox`，Claude 映射为 `--permission-mode bypassPermissions --dangerously-skip-permissions`（无确认修改文件与执行命令，具有破坏性风险）；如只需只读审阅，请先在输入框左侧图标面板切换为「仅审阅（`reject`）」。字段缺失时用默认 `allow`；显式保存为 `reject` 的已有设置保持不变；显式写成非法值（手改坏了）按 `reject` 处理；设置文件损坏或读不了时回退为关闭 + `reject`，不会静默获得文件操作权限。
 - 模型选择：agy 来自 `agy models`；Codex 来自 `codex debug models`（当前生效的目录，含各模型支持的思考强度）；Claude 合并 `~/.claude/settings.json` 的模型值与 DeepSeek `/models`，没有可用数据时回退到 `sonnet`/`opus`/`haiku`。面板可选「跟随默认」、列表内的模型或手动输入模型 ID（支持 Claude 的 `[1M]` 后缀），思考强度随所选模型的支持范围更新。
 - 启动方式：Codex 优先直接解析 `@openai/codex` 自带的原生可执行文件（不再经 `codex.js` 二次 spawn），Windows 上查模型、查额度和运行都不会弹控制台窗；找不到原生平台包时回退到 `codex.js`。
 - 额度显示：按当前引擎实际接入的服务商显示——agy 走原有 `/quota`；Codex 官方账号走 app-server 的 `account/rateLimits/read`；Claude 官方账号读取 Claude Code 写入 `~/.claude.json` 的 `cachedUsageUtilization`（超过 24 小时、账号不匹配或所有窗口都已重置时不展示旧数据，并提示去 Claude Code 里执行 `/usage` 刷新）；Codex 或 Claude 的 provider 指向 DeepSeek API 时，显示该 DeepSeek 账户的余额（`/user/balance`），卡片注明当前引擎经 DeepSeek API 接入。API Key 按量计费不显示订阅窗口，第三方网关没有额度接口时显示中性提示。额度只用于显示，不参与预检拦截；查询结果缓存 10 分钟并可手动刷新（失败保留旧值）。API key 只在后端读取后用于对应接口，不写日志、不返回前端。
@@ -48,11 +48,25 @@
 
 ## 工具
 
-- `ext_subagent(prompt, title, cwd?, fresh?, background?)`：把任务交给本会话当前引擎的外部子代理。默认等结果；`background=true`、同会话已有任务在运行、或 prompt 开头出现明确后台指令时转后台，由 DSH 完成通知回传结果。
+- `ext_subagent(prompt, title, cwd?, fresh?, background?)`：把任务交给本会话当前引擎的外部子代理。默认等结果；`background=true`、同会话已有任务在运行、或 prompt 开头出现明确后台指令时转后台，由 DSH 完成通知回传结果。首次运行（或自检脚本号更新后）会自动运行一次环境自检。
 - `ext_subagent_status(run?, lines?)`：只读查询后台运行进度（标题、引擎、耗时、工具次数、token 用量与最近事件）；不启动、不终止、不改设置。
 - `ext_subagent_reply(questionId, answer)`：主 agent 回答子代理运行中提出的问题（见下一节）。
-- 开关关闭时上列工具都从模型上下文隐藏；若历史调用硬调会被 guard 拦下并交回主会话。失败（未开启、CLI 缺失、运行失败）不会自动改跑本地模型，结果里会说明原因。
+- 开关默认开启；手动关闭时上列工具都从模型上下文隐藏，若历史调用硬调会被 guard 拦下并交回主会话。失败（未开启、CLI 缺失、运行失败）不会自动改跑本地模型，结果里会说明原因。
 - `title` 传不超过 20 字的任务短名，不加工具名前缀或引号。旧会话中形如 `agy调用中：“…”` 的长标题仍会被展示层规整。后台任务的这个标题也会显示在右侧「子智能体」分栏与输入框的运行中列表里。
+
+## 首次使用与自动自检
+
+新装并完全重启 DSH 后，插件默认处于**开启状态**（`enabled: true`）且默认权限为**文件操作**（`permission: allow`，子代理可直接改文件与执行命令；需要只读时请在面板切为「仅审阅」）。
+
+- **自动自检何时触发**：自检脚本号常量 `PREFLIGHT_SCRIPT_VERSION` 定义在 `lib/preflight.mjs`（当前值：`1`）。仅在**尚无完成记录**或**已记录脚本号与当前 `PREFLIGHT_SCRIPT_VERSION` 不同**时自动运行一次。
+  - **非阻断即写记录**：只要没有被阻断（`report.blocking !== true`），就把 `{ scriptVersion, checkedAt }` 写入 `$DSH_HOME/antigravity-preflight.json`（原子写，POSIX `0600`）。仅有 `WARN`（如 Codex 用 API Key / 第三方网关没有套餐额度接口、Claude 未刷新 `/usage` 缓存）说明本次自检已完成且环境可用：首调仍会在结果里显示一行告警说明，但不会每次调用都重跑探针。
+  - **阻断失败不记录**：遇到阻断失败（缺运行时文件、找不到或起不来 CLI）时不写入记录，下次调用继续重试，直到自检非阻断并记下脚本号。
+  - **之后不再自动自检**：一旦记录的脚本号等于当前 `PREFLIGHT_SCRIPT_VERSION`，后续任何调用都不再触发自动自检（不看引擎、模型、权限、开关、CLI 文件、运行时文件或插件版本变化，也没有 TTL/定时重查）；仅当开发修改自检脚本并递增 `PREFLIGHT_SCRIPT_VERSION`，或用户手动删除 `$DSH_HOME/antigravity-preflight.json` 重置时才会再检。
+- **检查项与策略**：
+  1. 插件运行时就绪（`$DSH_HOME/antigravity-runtime/` 必需文件存在）——缺失时**阻断**启动并交回主会话，附修复步骤。
+  2. CLI 存在且可启动（`agy --help` 按退出码判断，`codex --version` / `claude --version`）——缺失或无法启动时**阻断**启动并给出安装 / `ANTIGRAVITY_*` 环境变量指引。
+  3. 登录与额度探活（agy 复用 `/quota`，Codex / Claude 复用各自额度读取）——失败或超时只记 **WARN**（提示执行 `agy login` 或检查网络/代理），**不阻断**启动，也不影响本次脚本号落盘；自检刚拿到的 agy 额度结果会直接复用到本轮红点检查，不重复拉起进程。
+- **首次输出**：自检阻断时返回带诊断清单与修复建议的 `handoff` 结果，不启动 ACP；全部通过时继续正常委派，只在本次结果（同步或后台回执）的 `summary` 开头加一行 `[首次环境自检] <引擎> 环境正常，可正常使用。`；仅告警时同样只加一行告警说明（不阻断，之后不再重检）。不附带结构化检查清单或额外字段，工具 schema 与常驻上下文都没有为自检增加内容。
 
 ## 右侧「子智能体」分栏
 
@@ -91,7 +105,7 @@
 plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 ```
 
-或在 DSH 插件页安装 `dsh-multi-subagent`（锁定版本可写 `dsh-multi-subagent@0.5.3`）。非桌面 profile 可用 `dsh plugin --profile <name> add dsh-multi-subagent`。`@deepseek-ai/dsh-subagent-acp` 是本包的普通依赖，会随插件一起装进 profile；DSH Desktop 的 profile 关闭了 pnpm 的 peer 自动安装，因此不要把它改回 `peerDependencies`。从旧包升级时先卸载 `dsh-antigravity-subagent`（或离线一次性替换 profile 依赖与 bundles），再安装 `dsh-multi-subagent`，只保留一个，然后完全重启 DSH。
+ 或在 DSH 插件页安装 `dsh-multi-subagent`（锁定版本可写 `dsh-multi-subagent@0.5.4`）。非桌面 profile 可用 `dsh plugin --profile <name> add dsh-multi-subagent`。`@deepseek-ai/dsh-subagent-acp` 是本包的普通依赖，会随插件一起装进 profile；DSH Desktop 的 profile 关闭了 pnpm 的 peer 自动安装，因此不要把它改回 `peerDependencies`。从旧包升级时先卸载 `dsh-antigravity-subagent`（或离线一次性替换 profile 依赖与 bundles），再安装 `dsh-multi-subagent`，只保留一个，然后完全重启 DSH。
 
 开发调试可用 `link:<仓库绝对路径>` 安装本仓库。`link:` 不会安装本仓库的普通依赖：仓库没有本地 `node_modules` 时，三个 ACP 子路径会自动从当前 DSH profile 解析已安装的 `@deepseek-ai/dsh-subagent-acp`；profile 里也没有时，需要先在仓库安装依赖，或在 profile 显式安装兼容版本后完全重启 DSH。仓库地址为 <https://github.com/songzijiang/dsh-multi-subagent>。
 
@@ -104,7 +118,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 ## 0.4.2 安全与隐私加固
 
-- **默认权限收紧**：权限默认从 `allow` 改为 `reject`，缺失/损坏值也按 `reject` 处理。之前已经在设置里显式保存 `allow` 的保持不变，请在面板确认自己确实需要无沙箱运行。
+- **默认权限变更记录**：0.4.2 曾将默认权限收紧为 `reject`；当前版本为降低新装上手成本已改回默认 `enabled: true`、`permission: allow`（文件操作）。之前已在设置文件里显式保存 `reject` 或 `enabled: false` 的用户不受影响；如需只读模式请在面板切为「仅审阅」。
 - **日志脱敏**：覆盖环境变量式键名（如 `DEEPSEEK_API_KEY=`、`ANTHROPIC_AUTH_TOKEN=`）、Authorization/Cookie Header、URL 里的 `user:pass@`/query token、常见裸密钥（`sk-`/`ghp_`/`AIza`/JWT 等）和 PEM 私钥；CLI 错误输出、额度解析错误回传前也过同一套脱敏。
 - **跨会话隔离**：实时日志按每次运行的随机 `runTag` 标注（行尾 `[run:...]`）并精确过滤，无 tag 的旧记录才回退到 `sid+callId` 的偏移窗口；不会把别会话/别任务的思考与工具参数显示到当前卡片。`/runs` 不再返回 `promptHead`、`/state` 不再返回所有会话的 `usage`；kill 校验会话归属；`ext_subagent_status` 只读本会话的运行。
 - **HTTP 校验**：拒绝缺失 `Host` 的请求；`Origin`/`Referer` 存在时必须与请求 `Host` 同端口，避免同机其他本地端口的页面调用这些接口。
@@ -129,6 +143,7 @@ node tools/ask-shim-args-selftest.mjs
 node tools/status-selftest.mjs
 node tools/agy-category-selftest.mjs            # 纯逻辑
 node tools/agy-category-selftest.mjs app.asar   # 可选：在副本上验证分类补丁/迁移
+node tools/preflight-selftest.mjs
 ```
 
 真实 CLI 冒烟（可选，会消耗少量模型额度）：`node tools/ask-cli-smoke.mjs claude|codex|agy`（直连）、`node tools/ask-shim-smoke.mjs claude|codex|antigravity`（经过插件 shim）。

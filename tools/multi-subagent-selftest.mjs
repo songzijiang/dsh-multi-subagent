@@ -28,10 +28,12 @@ import { hintTextFor, promptPresetInfo, PROMPT_PRESETS } from '../lib/prompts.mj
 import { sanitize } from '../lib/live-log.mjs'
 import { createOutcomeStore } from '../lib/outcomes.mjs'
 import {
+  DEFAULTS,
   ENGINE_EFFORT_OPTIONS,
   clearSessionOverride,
   isValidEngineEffort,
   isValidModelId,
+  loadSettings,
   normalizeSettings,
   readSessionOverride,
   resolveAgyExecutable,
@@ -68,7 +70,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.5.3')
+  assert.equal(pkg.version, '0.5.4')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes(`clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: '${pkg.version}' }`))
   assert.equal(pkg.meta.title, '多引擎子代理')
@@ -676,11 +678,49 @@ check('日志脱敏覆盖环境变量、Header/Cookie、URL token、裸密钥与
   assert.equal(sanitize('token count: 12'), 'token count: 12')
 })
 
-check('未知或缺失 permission 时默认 reject，显式 allow 才放行', () => {
-  assert.equal(normalizeSettings({}).permission, 'reject')
-  assert.equal(normalizeSettings({ permission: 'bogus' }).permission, 'reject')
+check('默认启用且默认 permission 为 allow，显式 reject 保留只读', () => {
+  assert.equal(DEFAULTS.enabled, true)
+  assert.equal(DEFAULTS.permission, 'allow')
+  assert.equal(normalizeSettings({}).enabled, true)
+  assert.equal(normalizeSettings({ enabled: false }).enabled, false)
+  assert.equal(normalizeSettings({ enabled: 'bogus' }).enabled, false, '显式非布尔 enabled 按关闭处理')
+  assert.equal(normalizeSettings({}).permission, 'allow')
+  assert.equal(normalizeSettings({ permission: 'bogus' }).permission, 'reject', '非法 permission 必须 fail-closed')
   assert.equal(normalizeSettings({ permission: 'allow' }).permission, 'allow')
   assert.equal(normalizeSettings({ permission: 'reject' }).permission, 'reject')
+  assert.equal(normalizeSettings({ enabled: null }).enabled, false)
+  assert.equal(normalizeSettings({ permission: null }).permission, 'reject')
+})
+
+check('设置文件损坏/不可读时 fail-closed，缺失文件才用新装默认', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-multi-load-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  try {
+    assert.equal(loadSettings().enabled, true, '没有文件时按新装默认开启')
+    assert.equal(loadSettings().permission, 'allow')
+    writeFileSync(join(dir, 'antigravity-subagent.json'), '{broken json', 'utf8')
+    const broken = loadSettings()
+    assert.equal(broken.enabled, false, '损坏文件不能静默开启')
+    assert.equal(broken.permission, 'reject', '损坏文件不能保留文件操作权限')
+    writeFileSync(join(dir, 'antigravity-subagent.json'), '{"enabled":false,"permission":"reject"}', 'utf8')
+    const saved = loadSettings()
+    assert.equal(saved.enabled, false)
+    assert.equal(saved.permission, 'reject')
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+check('CLI 额度 / 模型失败日志回调签名一致（不能静默吞掉）', () => {
+  const quotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
+  const modelsSource = readFileSync(join(root, 'lib', 'cli-models.mjs'), 'utf8')
+  assert.ok(!quotaSource.includes('logger?.warn?.'), 'cli-quota 的 logger 是普通函数，不能调 .warn')
+  assert.ok(!modelsSource.includes('logger?.warn?.'), 'cli-models 的 logger 是普通函数，不能调 .warn')
+  assert.ok(quotaSource.includes('logger?.('), 'cli-quota 必须直接调用回调')
+  assert.ok(modelsSource.includes('logger?.('), 'cli-models 必须直接调用回调')
 })
 
 check('会话覆盖保留合法 runTag，非法 runTag 归空', () => {

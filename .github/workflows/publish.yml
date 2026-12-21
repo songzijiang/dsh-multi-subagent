@@ -46,12 +46,14 @@ jobs:
           node --check lib/cli-quota.mjs
           node --check lib/shim-cli.mjs
           node --check lib/shim.mjs
+          node --check lib/preflight.mjs
           node --check lib/client.js
           node tools/multi-subagent-selftest.mjs
           node tools/ask-main-selftest.mjs
           node tools/ask-shim-args-selftest.mjs
           node tools/status-selftest.mjs
           node tools/agy-category-selftest.mjs
+          node tools/preflight-selftest.mjs
 
       - name: Publish
         run: npm publish --provenance --access public
