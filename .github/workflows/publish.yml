@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       dist_tag_action:
-        description: '输入 promote-latest 时只把当前 package.json 版本 promote 到 npm latest，不重新发布'
+        description: '输入 promote-latest 时只把当前 package.json 版本 promote 到 npm latest（需 npm 包启用 Allow npm dist-tag），不重新发布'
         required: false
         default: ''
         type: string
