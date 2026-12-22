@@ -81,7 +81,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.5.6')
+  assert.equal(pkg.version, '0.5.7')
   assert.equal(pkg.engines?.dsh, '^0.3.0-rc.4')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes(`clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: '${pkg.version}' }`))
@@ -1572,6 +1572,16 @@ check('欢迎弹窗：root 浮层注册、仓库/Issue 链接、可访问性与�
   assert.ok(client.includes('event.button === 0'))
   assert.ok(client.includes("maxHeight: 'min(660px, 100%)'"))
   assert.ok(client.includes('关闭后不再自动弹出'))
+  assert.ok(!client.includes('--dsw-alias-label-on-brand'), '不得依赖 DSH 未公开的 --dsw-alias-label-on-brand')
+  const primaryStart = client.indexOf('primaryBtn: {')
+  const primaryEnd = client.indexOf('},', primaryStart)
+  assert.ok(primaryStart > 0 && primaryEnd > primaryStart, '未找到欢迎弹窗主按钮样式')
+  const primaryBlock = client.slice(primaryStart, primaryEnd)
+  assert.ok(!primaryBlock.includes('background: tokens.accent'), '主按钮不得用实心 brand-primary 背景叠固定白字')
+  assert.ok(
+    primaryBlock.includes('color: tokens.accent') && primaryBlock.includes('color-mix('),
+    '主按钮应使用 accent 淡底 + accent 文字保证深浅主题可读',
+  )
   const host = readFileSync(join(root, 'index.js'), 'utf8')
   assert.ok(host.includes("import { createWelcomeStore } from './lib/welcome.mjs'"))
   assert.ok(host.includes('const welcome = createWelcomeStore({ log })'))
