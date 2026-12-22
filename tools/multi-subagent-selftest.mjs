@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -52,7 +52,8 @@ import { createStatusTool } from '../lib/status.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-const client = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
+// Git 在 Windows runner 上通常按 CRLF 检出；多行片段断言统一成 LF，避免行尾差异误报。
+const client = readFileSync(join(root, 'lib', 'client.js'), 'utf8').replace(/\r\n/g, '\n')
 
 let failures = 0
 function check(name, body) {
@@ -79,7 +80,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.5.5-alpha.1')
+  assert.equal(pkg.version, '0.5.5-alpha.2')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes(`clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: '${pkg.version}' }`))
   assert.equal(pkg.meta.title, '多引擎子代理')
@@ -578,7 +579,9 @@ check('Codex 原生二进制优先于 codex.js，子进程环境按入口设置'
     writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: target.packageName, version: '0.0.0' }))
     resolved = resolveCodexCommand()
     assert.ok(resolved !== null)
-    assert.equal(resolved.command, binary)
+    // macOS 的 /var 是指向 /private/var 的符号链接：Node 的 require.resolve 会给出 realpath，
+    // 所以按真实路径比较，不能要求字符串与 mkdtemp 返回的 /var/... 完全一致。
+    assert.equal(realpathSync(resolved.command), realpathSync(binary))
     assert.deepEqual(resolved.args, [])
 
     process.env.ELECTRON_RUN_AS_NODE = '1'
