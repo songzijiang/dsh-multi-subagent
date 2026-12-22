@@ -30,6 +30,7 @@ import { setModelLogger } from './lib/cli-models.mjs'
 import { setQuotaLogger } from './lib/quota.mjs'
 import { mountStateRoutes } from './lib/routes.mjs'
 import { createStatusTool } from './lib/status.mjs'
+import { createWelcomeStore } from './lib/welcome.mjs'
 import {
   DEFAULT_PROMPT_PRESET,
   emptyUsage,
@@ -525,6 +526,7 @@ export function apply(ctx, config = {}) {
   let notifyState = () => {}
   const store = createStore(log, (sid) => notifyState(sid))
   const runs = createRuns(log)
+  const welcome = createWelcomeStore({ log })
   const disposers = []
 
   const getWebServer = () => {
@@ -597,7 +599,7 @@ export function apply(ctx, config = {}) {
 
   let routeState = 'unknown'
   try {
-    const disposeRoutes = mountStateRoutes(ctx, { store, runs, log, uiPatchRestartRequired })
+    const disposeRoutes = mountStateRoutes(ctx, { store, runs, welcome, log, uiPatchRestartRequired })
     if (typeof disposeRoutes === 'function') disposers.push(disposeRoutes)
     routeState = 'ok'
     log.info('状态接口已交给 webServer 挂载')

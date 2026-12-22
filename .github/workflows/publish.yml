@@ -56,6 +56,7 @@ jobs:
           node --check lib/shim-cli.mjs
           node --check lib/shim.mjs
           node --check lib/preflight.mjs
+          node --check lib/welcome.mjs
           node --check lib/client.js
           node tools/multi-subagent-selftest.mjs
           node tools/ask-main-selftest.mjs

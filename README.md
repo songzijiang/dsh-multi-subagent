@@ -43,7 +43,7 @@
 - 额度显示：按当前引擎实际接入的服务商显示——agy 走原有 `/quota`；Codex 官方账号走 app-server 的 `account/rateLimits/read`；Claude 官方账号读取 Claude Code 写入 `~/.claude.json` 的 `cachedUsageUtilization`（超过 24 小时、账号不匹配或所有窗口都已重置时不展示旧数据，并提示去 Claude Code 里执行 `/usage` 刷新）；Codex 或 Claude 的 provider 指向 DeepSeek API 时，显示该 DeepSeek 账户的余额（`/user/balance`），卡片注明当前引擎经 DeepSeek API 接入。API Key 按量计费不显示订阅窗口，第三方网关没有额度接口时显示中性提示。额度只用于显示，不参与预检拦截；查询结果缓存 10 分钟并可手动刷新（失败保留旧值）。API key 只在后端读取后用于对应接口，不写日志、不返回前端。
 - 界面 14×14 图标随引擎即时切换（Antigravity 用原图标，Codex 用 ChatGPT 的六瓣结标志，Claude Code 为暖橙星芒）；输入框 tooltip、面板标题、运行中/完成卡片标题与统计文字也使用当前引擎名。Codex 图标来源与商标声明见 `assets/SOURCES.md`。
 - DSH 过程组的步骤头在 Windows 上经 `app.asar` 分类补丁显示具体引擎（例如「正在调用 Codex」「已调用 Claude Code」）：运行中的步骤读本会话当前选定的引擎，结束后的步骤读工具结果自带的 `meta.engine`，之后切引擎或刷新页面都不会改错历史条目；取不到引擎时显示通用的「外部子代理」。macOS / Linux 不改写 `app.asar`，步骤头保持 DSH 原生通用工具文案。
-- `dsh-multi-subagent` 需要 Node.js 20+ 与 DSH `^0.3.0-rc.4`（以本机实测版本为下界）；正常安装会带装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 **Windows、macOS、Linux** 三平台（注：Windows 已完成真机端到端验证；macOS 与 Linux 已完成跨平台代码适配，并纳入 GitHub Actions 三平台测试矩阵，真机 DSH Desktop 与真实 CLI 端到端冒烟待实机验证）。
+- `dsh-multi-subagent` 需要 Node.js 20+ 与 DSH `^0.3.0-rc.4`（以本机实测版本为下界）；正常安装会带装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 **Windows、macOS、Linux** 三平台（注：Windows 已完成真机端到端验证；macOS 与 Linux 已完成跨平台代码适配，并纳入 GitHub Actions 三平台测试（Linux / Windows 随每次提交运行，macOS 每日定时与手动触发，避免 runner 排队阻塞主 CI），真机 DSH Desktop 与真实 CLI 端到端冒烟待实机验证）。
 - CLI 入口发现顺序（均要求 POSIX 下为普通文件且具备可执行位 `X_OK`）：
   - `agy`：优先 `ANTIGRAVITY_AGY`，其次 `PATH`；找不到时 Windows 回退 `%LOCALAPPDATA%\agy\bin\agy.exe` 与 `~/.gemini/bin/agy.exe`，macOS / Linux 回退 `~/.gemini/bin/agy` 及常见本机 bin 目录（macOS 含 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.npm-global/bin`、`~/Library/pnpm`、`~/.bun/bin`、`~/.volta/bin`、`~/.asdf/shims`、`~/.mise/shims`；Linux 含 `~/.local/bin`、`~/.npm-global/bin`、`~/.local/share/pnpm`、`~/.bun/bin`、`~/.volta/bin`、`/usr/local/bin`；两者还会扫描 nvm（`~/.nvm/versions/node/*/bin`）与 fnm（`~/.fnm`、`~/.local/share/fnm`、macOS `~/Library/Application Support/fnm` 下的 `node-versions/*/installation/bin`）版本目录，新版本优先）。
   - `codex`：优先 `ANTIGRAVITY_CODEX`，其次 `PATH` 及上述非 Windows 常见回退目录；Windows 优先解析原生 `codex.exe` / `codex.js`，macOS / Linux 跟踪 `codex` symlink（及 `../lib/node_modules/@openai/codex/bin/codex.js`）优先解析 `darwin`/`linux` 原生二进制，找不到再回退 `codex.js`。
@@ -62,6 +62,7 @@
 
 新装并完全重启 DSH 后，插件默认处于**开启状态**（`enabled: true`）且默认权限为**文件操作**（`permission: allow`，子代理可直接改文件与执行命令；需要只读时请在面板切为「仅审阅」）。
 
+- **首次安装引导**：第一次进入 DSH 时会弹出一张欢迎弹窗，介绍引擎配置、任务委派与权限注意事项，并附 GitHub 仓库（<https://github.com/songzijiang/dsh-multi-subagent>）和 Issue 链接。点击「开始使用」、关闭按钮、遮罩或按 Esc 确认后，会在 `$DSH_HOME/antigravity-subagent-welcome.json` 写入已读标记，之后启动、刷新和升级都不再弹出；删除该文件并重启 DSH 可重新触发。旧版本升级后因尚无标记也会提示一次。
 - **自动自检何时触发**：自检脚本号常量 `PREFLIGHT_SCRIPT_VERSION` 定义在 `lib/preflight.mjs`（当前值：`1`）。仅在**尚无完成记录**或**已记录脚本号与当前 `PREFLIGHT_SCRIPT_VERSION` 不同**时自动运行一次。
   - **非阻断即写记录**：只要没有被阻断（`report.blocking !== true`），就把 `{ scriptVersion, checkedAt }` 写入 `$DSH_HOME/antigravity-preflight.json`（原子写，POSIX `0600`）。仅有 `WARN`（如 Codex 用 API Key / 第三方网关没有套餐额度接口、Claude 未刷新 `/usage` 缓存）说明本次自检已完成且环境可用：首调仍会在结果里显示一行告警说明，但不会每次调用都重跑探针。
   - **阻断失败不记录**：遇到阻断失败（缺运行时文件、找不到或起不来 CLI）时不写入记录，下次调用继续重试，直到自检非阻断并记下脚本号。
@@ -109,7 +110,7 @@
 plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 ```
 
- 或在 DSH 插件页安装 `dsh-multi-subagent`（锁定版本可写 `dsh-multi-subagent@0.5.5`）。非桌面 profile 可用 `dsh plugin --profile <name> add dsh-multi-subagent@0.5.5`。`@deepseek-ai/dsh-subagent-acp` 是本包的普通依赖，会随插件一起装进 profile；DSH Desktop 的 profile 关闭了 pnpm 的 peer 自动安装，因此不要把它改回 `peerDependencies`。从旧包升级时先卸载 `dsh-antigravity-subagent`（或离线一次性替换 profile 依赖与 bundles），再安装 `dsh-multi-subagent`，只保留一个，然后完全重启 DSH。
+ 或在 DSH 插件页安装 `dsh-multi-subagent`（锁定版本可写 `dsh-multi-subagent@0.5.6`）。非桌面 profile 可用 `dsh plugin --profile <name> add dsh-multi-subagent@0.5.6`。`@deepseek-ai/dsh-subagent-acp` 是本包的普通依赖，会随插件一起装进 profile；DSH Desktop 的 profile 关闭了 pnpm 的 peer 自动安装，因此不要把它改回 `peerDependencies`。从旧包升级时先卸载 `dsh-antigravity-subagent`（或离线一次性替换 profile 依赖与 bundles），再安装 `dsh-multi-subagent`，只保留一个，然后完全重启 DSH。
 
 开发调试可用 `link:<仓库绝对路径>` 安装本仓库。`link:` 不会安装本仓库的普通依赖：仓库没有本地 `node_modules` 时，三个 ACP 子路径会自动从当前 DSH profile 解析已安装的 `@deepseek-ai/dsh-subagent-acp`；profile 里也没有时，需要先在仓库安装依赖，或在 profile 显式安装兼容版本后完全重启 DSH。仓库地址为 <https://github.com/songzijiang/dsh-multi-subagent>。
 
@@ -117,7 +118,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 - 宿主 `apply` 会把 shim 及其依赖展开到 `$DSH_HOME/antigravity-runtime/`；provider 的 `args` 在激活时用 `DSH_HOME` 拼路径，所以 npm / link 两种安装方式都不依赖仓库路径。外部子代理的终态历史保存在 `$DSH_HOME/antigravity-subagent-outcomes.json`。
 - 设置是全局一份 + 每会话副本：会话首次读取时固定，之后别的会话改全局不影响它。`POST /api/dsh-multi-subagent/state` 的修改会写入全局，并同步当前会话副本。
-- 前端数据面：`/api/dsh-multi-subagent/state`、`/runs`、`/events`、`/quota`（仅 agy 使用）。
+- 前端数据面：`/api/dsh-multi-subagent/state`、`/runs`、`/events`、`/quota`（仅 agy 使用）、`/welcome`（首次引导的待展示状态与已读确认）。
 - 实时日志默认写 `$DSH_HOME/antigravity-live.log`（脱敏后落盘，超过 2MB 滚动保留尾部 1MB）；过程里的「任务」行在「思考」之前展示本轮 DSH 发给子代理的 prompt 正文（脱敏、空白折叠为单行、最多 20000 字）；原始 ACP 报文日志 `acpLog` 默认关闭。日志、设置与会话映射文件在 POSIX 下以 0600 创建。
 
 ## 0.4.2 安全与隐私加固

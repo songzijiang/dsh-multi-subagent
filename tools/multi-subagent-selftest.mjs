@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import { createAntigravityTool } from '../lib/delegate.mjs'
@@ -80,7 +81,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.5.5')
+  assert.equal(pkg.version, '0.5.6')
   assert.equal(pkg.engines?.dsh, '^0.3.0-rc.4')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes(`clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: '${pkg.version}' }`))
@@ -251,7 +252,7 @@ check('首次实际写入分类补丁后，客户端收到重启标志并明确�
   assert.ok(host.includes("uiPatch.status === 'applied'"))
   assert.ok(host.includes('globalThis[UI_PATCH_RESTART_KEY] = true'))
   assert.ok(host.includes('globalThis[UI_PATCH_RESTART_KEY] === true'))
-  assert.ok(host.includes('mountStateRoutes(ctx, { store, runs, log, uiPatchRestartRequired })'))
+  assert.ok(host.includes('mountStateRoutes(ctx, { store, runs, welcome, log, uiPatchRestartRequired })'))
   assert.ok(client.includes('state.uiPatchRestartRequired === true'))
   assert.ok(client.includes('子代理分类补丁已写入，需要完全重启 DSH 才生效。'))
   assert.ok(client.includes('uiPatchNoticeAcknowledged'))
@@ -1359,6 +1360,285 @@ await checkAsync('HTTP 路由：未实际写入分类补丁时不提示重启', 
     assert.equal(body.uiPatchRestartRequired, false)
   } finally {
     dispose?.()
+  }
+})
+
+await checkAsync('首次安装欢迎状态：确认后持久化，写盘失败保持待确认', async () => {
+  const { WELCOME_VERSION, createWelcomeStore, readWelcomeStatus } = await import('../lib/welcome.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-welcome-'))
+  const warnings = []
+  const log = { warn: (message) => warnings.push(String(message)) }
+  try {
+    const file = join(dir, 'welcome.json')
+    assert.equal(readWelcomeStatus(file).pending, true, '没有标记文件的新装应弹出欢迎窗')
+    let now = 1700000000000
+    const store = createWelcomeStore({ file, log, now: () => now })
+    assert.equal(store.status().pending, true)
+    const first = store.acknowledge()
+    assert.deepEqual(first, { pending: false, changed: true, acknowledgedAt: now })
+    const record = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(record.version, WELCOME_VERSION)
+    assert.equal(record.seen, true)
+    assert.equal(record.acknowledgedAt, now)
+    now += 5000
+    assert.deepEqual(
+      store.acknowledge(),
+      { pending: false, changed: false, acknowledgedAt: 1700000000000 },
+      '重复确认应幂等，不改写 acknowledgedAt',
+    )
+    assert.equal(createWelcomeStore({ file, log }).status().pending, false, '重启后从磁盘读到已读')
+    assert.equal(readWelcomeStatus(file, { log }).pending, false)
+
+    writeFileSync(file, JSON.stringify({ version: 1, seen: false }))
+    assert.equal(readWelcomeStatus(file, { log }).pending, true, '显式重置后重新提示')
+    writeFileSync(file, '{broken')
+    const before = warnings.length
+    assert.equal(readWelcomeStatus(file, { log }).pending, false, '损坏文件按已读处理，避免每次启动弹窗')
+    assert.ok(warnings.length > before)
+    rmSync(file)
+    assert.equal(readWelcomeStatus(file).pending, true, '删除标记文件可重新触发')
+
+    // 写盘失败不能把内存态标成已读，也不能把用户锁在一个关不掉的窗口里。
+    const blockedDir = join(dir, 'blocked')
+    mkdirSync(blockedDir)
+    const pending = createWelcomeStore({ file: join(blockedDir, 'welcome.json'), log })
+    assert.equal(pending.status().pending, true)
+    rmSync(blockedDir, { recursive: true, force: true })
+    writeFileSync(blockedDir, 'not a directory')
+    assert.throws(() => pending.acknowledge())
+    assert.equal(pending.status().pending, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('HTTP 路由：/welcome 仅限本机同源 JSON 请求，确认后重启仍为已读', async () => {
+  const { mountStateRoutes, WELCOME_PATH } = await import('../lib/routes.mjs')
+  const { createWelcomeStore } = await import('../lib/welcome.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-welcome-routes-'))
+  const file = join(dir, 'welcome.json')
+  const warnings = []
+  const disposers = []
+  const mount = (welcome) => {
+    const handlers = {}
+    const ctx = {
+      get(name) {
+        if (name === 'webServer') {
+          return {
+            register(route) {
+              handlers[route.path] = route.handler
+              return () => {}
+            },
+          }
+        }
+        return undefined
+      },
+      inject() {
+        return () => {}
+      },
+    }
+    const dispose = mountStateRoutes(ctx, {
+      store: { global: () => ({ enabled: true }), usage: () => null, forSession: () => ({}) },
+      runs: {},
+      welcome,
+      log: { warn: (message) => warnings.push(String(message)), info() {} },
+    })
+    if (typeof dispose === 'function') disposers.push(dispose)
+    return handlers
+  }
+  const request = (handler, { method = 'GET', body, headers = {}, remoteAddress = '127.0.0.1' } = {}) =>
+    new Promise((resolve, reject) => {
+      const res = {
+        statusCode: 0,
+        headers: {},
+        setHeader(name, value) {
+          this.headers[String(name).toLowerCase()] = value
+        },
+        end(chunk) {
+          try {
+            const raw = chunk === undefined ? '' : String(chunk)
+            resolve({ status: this.statusCode, body: raw === '' ? null : JSON.parse(raw), raw, headers: this.headers })
+          } catch (error) {
+            reject(error)
+          }
+        },
+      }
+      const req = Readable.from(body === undefined ? [] : [Buffer.from(body, 'utf8')])
+      Object.assign(req, {
+        method,
+        url: WELCOME_PATH,
+        headers: {
+          host: '127.0.0.1:56458',
+          'sec-fetch-site': 'same-origin',
+          ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+          ...headers,
+        },
+        socket: { remoteAddress },
+      })
+      try {
+        Promise.resolve(handler(req, res)).catch(reject)
+      } catch (error) {
+        reject(error)
+      }
+    })
+  try {
+    const first = mount(createWelcomeStore({ file, log: { warn() {} } }))
+    const initial = await request(first[WELCOME_PATH])
+    assert.equal(initial.status, 200)
+    assert.deepEqual(initial.body, { ok: true, pending: true, acknowledgedAt: 0 })
+    assert.equal(initial.headers['cache-control'], 'no-store')
+
+    const forbidden = await request(first[WELCOME_PATH], { remoteAddress: '10.0.0.8' })
+    assert.equal(forbidden.status, 403)
+    const crossOrigin = await request(first[WELCOME_PATH], { headers: { origin: 'http://evil.example' } })
+    assert.equal(crossOrigin.status, 403)
+    const notJson = await request(first[WELCOME_PATH], { method: 'POST', body: '{}', headers: { 'content-type': 'text/plain' } })
+    assert.equal(notJson.status, 415)
+    const nullOrigin = await request(first[WELCOME_PATH], { method: 'POST', body: '{}', headers: { origin: 'null' } })
+    assert.equal(nullOrigin.status, 403)
+    const wrongMethod = await request(first[WELCOME_PATH], { method: 'DELETE' })
+    assert.equal(wrongMethod.status, 405)
+    const badJson = await request(first[WELCOME_PATH], { method: 'POST', body: '{' })
+    assert.equal(badJson.status, 400)
+    assert.equal(badJson.body.error, 'bad-json')
+    const notObject = await request(first[WELCOME_PATH], { method: 'POST', body: '[]' })
+    assert.equal(notObject.status, 400)
+    assert.equal(notObject.body.error, 'not-an-object')
+
+    const ack = await request(first[WELCOME_PATH], { method: 'POST', body: '{}' })
+    assert.equal(ack.status, 200)
+    assert.equal(ack.body.ok, true)
+    assert.equal(ack.body.pending, false)
+    assert.equal(ack.body.changed, true)
+    assert.ok(Number.isInteger(ack.body.acknowledgedAt) && ack.body.acknowledgedAt > 0)
+    const after = await request(first[WELCOME_PATH])
+    assert.equal(after.body.pending, false)
+
+    // 重新挂载并从磁盘重建 store = 重启 DSH 后仍不再弹。
+    const restarted = mount(createWelcomeStore({ file, log: { warn() {} } }))
+    const reloaded = await request(restarted[WELCOME_PATH])
+    assert.equal(reloaded.status, 200)
+    assert.equal(reloaded.body.pending, false)
+    const repeat = await request(restarted[WELCOME_PATH], { method: 'POST', body: '{}' })
+    assert.equal(repeat.body.ok, true)
+    assert.equal(repeat.body.pending, false)
+    assert.equal(repeat.body.changed, false)
+
+    const failing = mount({
+      status: () => ({ pending: true, acknowledgedAt: 0 }),
+      acknowledge() {
+        throw new Error('disk full at C:\\secret\\welcome.json')
+      },
+    })
+    const failed = await request(failing[WELCOME_PATH], { method: 'POST', body: '{}' })
+    assert.equal(failed.status, 500)
+    assert.deepEqual(failed.body, { ok: false, error: 'persist-failed' })
+    assert.ok(!failed.raw.includes('secret'), '错误响应不得泄露本机路径')
+    assert.equal(warnings.length > 0, true)
+
+    // 旧调用方未传 welcome 时安全降级为已读，不误弹。
+    const fallback = mount(undefined)
+    const fallbackStatus = await request(fallback[WELCOME_PATH])
+    assert.equal(fallbackStatus.status, 200)
+    assert.equal(fallbackStatus.body.pending, false)
+  } finally {
+    while (disposers.length > 0) {
+      try {
+        disposers.pop()()
+      } catch {
+        /* ignore */
+      }
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+check('欢迎弹窗：root 浮层注册、仓库/Issue 链接、可访问性与服务端接线', () => {
+  assert.ok(pkg.files.includes('lib/welcome.mjs'), '新模块必须进 npm 发布文件清单')
+  assert.ok(client.includes("const WELCOME_URL = '/api/dsh-multi-subagent/welcome'"))
+  assert.ok(client.includes("const WELCOME_REPO_URL = 'https://github.com/songzijiang/dsh-multi-subagent'"))
+  assert.ok(client.includes("const WELCOME_ISSUES_URL = 'https://github.com/songzijiang/dsh-multi-subagent/issues'"))
+  assert.ok(client.includes("ctx.slots.inject('shell.overlay'"))
+  assert.ok(client.includes("id: 'multi-subagent-welcome'"))
+  assert.ok(client.includes("role: 'dialog'"))
+  assert.ok(client.includes("'aria-modal': true"))
+  assert.ok(client.includes("'aria-labelledby': 'agy-welcome-title'"))
+  assert.ok(client.includes("'aria-describedby': 'agy-welcome-desc'"))
+  assert.ok(client.includes("WebkitAppRegion: 'no-drag'"))
+  assert.ok(client.includes("pointerEvents: 'auto'"))
+  assert.ok(client.includes('document.addEventListener(\'keydown\', onKeyDown, true)'))
+  assert.ok(client.includes("event.key === 'Escape'"))
+  assert.ok(client.includes('welcomeDoneInPage = true'))
+  assert.ok(client.includes('event.button === 0'))
+  assert.ok(client.includes("maxHeight: 'min(660px, 100%)'"))
+  assert.ok(client.includes('关闭后不再自动弹出'))
+  const host = readFileSync(join(root, 'index.js'), 'utf8')
+  assert.ok(host.includes("import { createWelcomeStore } from './lib/welcome.mjs'"))
+  assert.ok(host.includes('const welcome = createWelcomeStore({ log })'))
+  assert.ok(host.includes('mountStateRoutes(ctx, { store, runs, welcome, log, uiPatchRestartRequired })'))
+  const routes = readFileSync(join(root, 'lib', 'routes.mjs'), 'utf8')
+  assert.ok(routes.includes("export const WELCOME_PATH = '/api/dsh-multi-subagent/welcome'"))
+  assert.ok(routes.includes('welcomeStore.acknowledge()'))
+})
+
+check('欢迎弹窗：client apply 冒烟注册到 shell.overlay', () => {
+  let definition = null
+  const savedWindow = globalThis.window
+  const savedFetch = globalThis.fetch
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(value) {
+        definition = value
+      },
+    },
+  }
+  globalThis.fetch = async () => {
+    throw new Error('offline smoke')
+  }
+  try {
+    new Function(client)()
+    assert.equal(definition?.id, 'dsh-multi-subagent')
+    const React = {
+      createElement() {},
+      useEffect() {},
+      useState(value) {
+        return [value, () => {}]
+      },
+      useRef(value) {
+        return { current: value }
+      },
+      useCallback(fn) {
+        return fn
+      },
+      Fragment: 'Fragment',
+    }
+    const api = definition.factory((id) => (id === 'react' ? React : undefined))
+    const registrations = []
+    const ctx = {
+      get() {
+        return undefined
+      },
+      slots: {
+        inject(name, callback) {
+          return callback()
+        },
+        register(options, Component) {
+          registrations.push({ options, Component })
+          return () => {}
+        },
+      },
+    }
+    api.apply(ctx)
+    const welcome = registrations.find(
+      (entry) => entry.options?.name === 'shell.overlay' && entry.options?.id === 'multi-subagent-welcome',
+    )
+    assert.ok(welcome, 'client apply 必须把欢迎弹窗注册到 shell.overlay')
+    assert.equal(typeof welcome.Component, 'function')
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = savedFetch
   }
 })
 
