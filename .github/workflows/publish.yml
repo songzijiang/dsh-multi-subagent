@@ -7,6 +7,12 @@ name: Publish to npm
 
 on:
   workflow_dispatch:
+    inputs:
+      dist_tag_action:
+        description: '输入 promote-latest 时只把当前 package.json 版本 promote 到 npm latest，不重新发布'
+        required: false
+        default: ''
+        type: string
   push:
     tags:
       - 'v*'
@@ -59,6 +65,13 @@ jobs:
           node tools/preflight-selftest.mjs
           node tools/posix-process-tree-selftest.mjs
 
+      - name: Promote npm dist-tag to latest
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dist_tag_action == 'promote-latest' }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "moving npm dist-tag latest to dsh-multi-subagent@${VERSION}"
+          npm dist-tag add "dsh-multi-subagent@${VERSION}" latest
+
       - name: Resolve npm dist-tag
         id: dist_tag
         run: |
@@ -73,4 +86,5 @@ jobs:
           echo "publishing $VERSION under dist-tag: ${TAG:-latest}"
 
       - name: Publish
+        if: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.dist_tag_action == 'promote-latest') }}
         run: npm publish --provenance --access public --tag "${{ steps.dist_tag.outputs.tag }}"
