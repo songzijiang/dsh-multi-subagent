@@ -16,39 +16,46 @@
 # 需把 id 换成新值（config 与 name 不变）。
 #
 # 为什么不写死插件目录：provider 的 args 用 !!js 在激活时读进程环境拼路径，指向
-# $DSH_HOME/antigravity-runtime/shim.mjs；宿主半边 apply 时把 shim 和它的两个相对依赖
-# （settings.mjs、live-log.mjs）展开到那里。这样插件装在哪、用 link 还是 npm 安装都不影响。
+# $DSH_HOME/antigravity-runtime/shim.mjs；宿主半边 apply 时把 shim 及其 RUNTIME_FILES 里的
+# 运行时依赖（settings.mjs、engines.mjs、platform.mjs、live-log.mjs 等）展开到那里。
+# 这样插件装在哪、用 link 还是 npm 安装都不影响。
 #
 # 可按需改：
-#   command       跑 shim 的 node（默认 node，需 Node 20+）
-#   env.ANTIGRAVITY_AGY   覆盖 agy.exe 路径（默认先查 PATH，再回退 %LOCALAPPDATA%\agy\bin 与 ~/.gemini/bin）
+#   command       跑 shim 的运行时（默认取宿主 DSH_NODE_EXECUTABLE 或 process.execPath，配合 ELECTRON_RUN_AS_NODE=1，不依赖 PATH 里的 node）
+#   env.ANTIGRAVITY_AGY   覆盖 agy 路径（默认先查 PATH，再回退各平台常见目录与 ~/.gemini/bin）
 #   permission    这里写 reject 只是兜底；实际决策由 shim 按设置文件应答
 - insert:
     - id: subagent-acp-antigravity
       name: dsh-multi-subagent/acp-antigravity
       config:
         providerName: antigravity
-        command: node
+        command: !!js "process.env.DSH_NODE_EXECUTABLE || process.execPath"
         args:
           - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/antigravity-runtime/shim.mjs')"
+        env:
+          ELECTRON_RUN_AS_NODE: "1"
         permission: reject
     - id: subagent-acp-codex
       name: dsh-multi-subagent/acp-codex
       config:
         providerName: antigravity-codex
-        command: node
+        command: !!js "process.env.DSH_NODE_EXECUTABLE || process.execPath"
         args:
           - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/antigravity-runtime/shim-cli.mjs')"
           - codex
+        env:
+          ELECTRON_RUN_AS_NODE: "1"
         permission: reject
     - id: subagent-acp-claude
       name: dsh-multi-subagent/acp-claude
       config:
         providerName: antigravity-claude
-        command: node
+        command: !!js "process.env.DSH_NODE_EXECUTABLE || process.execPath"
         args:
           - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/antigravity-runtime/shim-cli.mjs')"
           - claude
+        env:
+          ELECTRON_RUN_AS_NODE: "1"
         permission: reject
     - id: dsh-multi-subagent
       name: dsh-multi-subagent

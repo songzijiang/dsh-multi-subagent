@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Syntax checks and self-tests
+        shell: bash
+        run: |
+          node --check index.js
+          node --check lib/acp-engine.mjs
+          node --check lib/acp-loader.mjs
+          node --check lib/agy-category.mjs
+          node --check lib/ask-inject.mjs
+          node --check lib/ask-main.mjs
+          node --check lib/cli-config.mjs
+          node --check lib/cli-models.mjs
+          node --check lib/cli-quota.mjs
+          node --check lib/client.js
+          node --check lib/delegate.mjs
+          node --check lib/engines.mjs
+          node --check lib/gate.mjs
+          node --check lib/http-utils.mjs
+          node --check lib/identity.mjs
+          node --check lib/live-log.mjs
+          node --check lib/outcomes.mjs
+          node --check lib/platform.mjs
+          node --check lib/preflight.mjs
+          node --check lib/prompts.mjs
+          node --check lib/quota.mjs
+          node --check lib/routes.mjs
+          node --check lib/settings.mjs
+          node --check lib/shim-cli.mjs
+          node --check lib/shim.mjs
+          node --check lib/status.mjs
+          node tools/multi-subagent-selftest.mjs
+          node tools/ask-main-selftest.mjs
+          node tools/ask-shim-args-selftest.mjs
+          node tools/status-selftest.mjs
+          node tools/agy-category-selftest.mjs
+          node tools/preflight-selftest.mjs
+          node tools/posix-process-tree-selftest.mjs

@@ -3,7 +3,7 @@
  * 跑法：node tools/preflight-selftest.mjs
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,6 +20,7 @@ const { createSubagentTools } = await import('../lib/delegate.mjs')
 const {
   PREFLIGHT_SCRIPT_VERSION,
   RUNTIME_FILES,
+  cliFixHint,
   createPreflight,
   readPreflightRecord,
 } = await import('../lib/preflight.mjs')
@@ -48,8 +49,10 @@ function makeEnv(tag) {
   }
   const agyPath = join(binDir, process.platform === 'win32' ? 'agy.exe' : 'agy')
   writeFileSync(agyPath, 'fake-agy-binary', 'utf8')
+  if (process.platform !== 'win32') chmodSync(agyPath, 0o755)
   const codexPath = join(binDir, process.platform === 'win32' ? 'codex.exe' : 'codex')
   writeFileSync(codexPath, 'fake-codex-binary', 'utf8')
+  if (process.platform !== 'win32') chmodSync(codexPath, 0o755)
   return {
     base,
     home,
@@ -155,8 +158,14 @@ await check('agyExecutable 不缓存不存在路径：安装 agy 后进程内可
     process.env.USERPROFILE = fakeHome
     process.env.HOME = fakeHome
     const before = agyExecutable({ fresh: true })
-    assert.equal(existsSync(before), false, '安装前解析到的回退路径应不存在且不被缓存')
+    assert.notEqual(before, exePath, '安装前不应命中尚未创建的 PATH 条目')
+    // POSIX 下可能命中宿主机真实安装的 /opt/homebrew/bin/agy 等回退路径（CI runner 没有）；
+    // 是否不缓存不存在路径由后面的「安装后立即命中新路径」验证。
+    if (process.platform === 'win32') {
+      assert.equal(existsSync(before), false, 'Windows 假 HOME/LOCALAPPDATA 下回退路径应不存在')
+    }
     writeFileSync(exePath, 'fake-agy', 'utf8')
+    if (process.platform !== 'win32') chmodSync(exePath, 0o755)
     const after = agyExecutable()
     assert.equal(after, exePath, '安装后不重启进程应立即找到新装的 agy')
     rmSync(exePath, { force: true })
@@ -169,6 +178,16 @@ await check('agyExecutable 不缓存不存在路径：安装 agy 后进程内可
     else process.env.USERPROFILE = prevProfile
     if (prevHomeEnv === undefined) delete process.env.HOME
     else process.env.HOME = prevHomeEnv
+  }
+})
+
+await check('cliFixHint 按平台显示对应 agy 路径指引', async () => {
+  const winHint = cliFixHint('antigravity', 'win32')
+  assert.ok(winHint.includes('agy.exe') && winHint.includes('%LOCALAPPDATA%'))
+  for (const plat of ['darwin', 'linux']) {
+    const posixHint = cliFixHint('antigravity', plat)
+    assert.ok(!posixHint.includes('agy.exe') && !posixHint.includes('%LOCALAPPDATA%'))
+    assert.ok(posixHint.includes('~/.gemini/bin/agy') && posixHint.includes('/opt/homebrew/bin/agy'))
   }
 })
 

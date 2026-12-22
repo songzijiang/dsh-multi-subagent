@@ -10,7 +10,7 @@ import path from 'node:path'
 import {
   RULES, V1_RULES, LEGACY_RULES, MARKER, ENGINE_MARKER, LEGACY_MARKER, patchedText, restoreLegacyText,
   restoreGenericText, inspectAgyCategory, applyAgyCategoryInPlace, revertAgyCategoryInPlace, ensureAgyCategory,
-  LEGACY_LABEL_FIXES, hasLegacyEngineLabels, upgradeEngineLabels,
+  resolveDshAsar, LEGACY_LABEL_FIXES, hasLegacyEngineLabels, upgradeEngineLabels,
 } from '../lib/agy-category.mjs'
 
 // Electron-as-Node 会把 .asar 路径当虚拟目录；测试自己复制/清理副本时直接按真实文件走。
@@ -73,6 +73,41 @@ assert.throws(() => patchedText(broken), /锚点不匹配/)
 // 一条锚点出现两次 → 同样拒绝
 const duplicate = unpatched + '\n' + RULES[0].from
 assert.throws(() => patchedText(duplicate), /锚点不匹配/)
+
+// 2b) macOS / Linux 默认跳过自动改写 app.asar，绝不触碰目标文件
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-category-platform-'))
+  try {
+    const fakeAsar = path.join(tmpDir, 'app.asar')
+    fs.writeFileSync(fakeAsar, 'original-unmodified-bytes', 'utf8')
+    for (const plat of ['darwin', 'linux']) {
+      const logs = []
+      const res = ensureAgyCategory({
+        asarPath: fakeAsar,
+        platform: plat,
+        log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+      })
+      assert.equal(res.status, 'skipped-platform')
+      assert.equal(res.platform, plat)
+      assert.ok(logs.some((m) => m.includes(plat)))
+      assert.equal(fs.readFileSync(fakeAsar, 'utf8'), 'original-unmodified-bytes')
+    }
+    const macAsar = path.resolve('/Applications/DeepSeek Harness.app/Contents/Resources/app.asar')
+    assert.equal(
+      resolveDshAsar(undefined, {
+        platform: 'darwin',
+        env: {},
+        home: '/Users/dev',
+        execPath: '/tmp/not-app/node',
+        argv: [],
+        exists: (candidate) => candidate === macAsar,
+      }),
+      macAsar,
+    )
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
 
 console.log('pure agy-category selftest: ok')
 

@@ -1,6 +1,8 @@
 # Publish to npm using Trusted Publishing (GitHub Actions OIDC).
 # No NPM_TOKEN secret / OTP is needed: npm trusts this repo + workflow file.
 # Trigger: push a v* tag, or run this workflow manually from the Actions tab.
+# Prerelease versions (e.g. 0.5.5-alpha.1) publish under the prerelease identifier
+# (alpha/beta/rc) as the npm dist-tag; stable versions publish under latest.
 name: Publish to npm
 
 on:
@@ -42,6 +44,7 @@ jobs:
           node --check lib/ask-inject.mjs
           node --check lib/ask-main.mjs
           node --check lib/engines.mjs
+          node --check lib/platform.mjs
           node --check lib/cli-models.mjs
           node --check lib/cli-quota.mjs
           node --check lib/shim-cli.mjs
@@ -54,6 +57,20 @@ jobs:
           node tools/status-selftest.mjs
           node tools/agy-category-selftest.mjs
           node tools/preflight-selftest.mjs
+          node tools/posix-process-tree-selftest.mjs
+
+      - name: Resolve npm dist-tag
+        id: dist_tag
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [[ "$VERSION" == *-* ]]; then
+            TAG="${VERSION#*-}"
+            TAG="${TAG%%.*}"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+          echo "publishing $VERSION under dist-tag: ${TAG:-latest}"
 
       - name: Publish
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --tag "${{ steps.dist_tag.outputs.tag }}"

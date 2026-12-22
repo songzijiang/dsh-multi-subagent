@@ -3,7 +3,8 @@
  * 跑法：node tools/multi-subagent-selftest.mjs
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,11 +22,19 @@ import {
   normalizeDeepSeekBalance,
   handleCodexQuotaRpcMessage,
 } from '../lib/cli-quota.mjs'
-import { CODEX_PLATFORM_TARGETS, buildChildEnv, resolveClaudeCommand, resolveCodexCommand } from '../lib/engines.mjs'
+import {
+  CODEX_PLATFORM_TARGETS,
+  buildChildEnv,
+  resolveClaudeCommand,
+  resolveCodexCommand,
+  resolveCommandFromOverride,
+} from '../lib/engines.mjs'
 import { loadOfficialAcp } from '../lib/acp-loader.mjs'
 import { verifyLocalRequest } from '../lib/http-utils.mjs'
+import { isExecutableFile, posixFallbackDirs, terminateProcessTree } from '../lib/platform.mjs'
+import { RUNTIME_FILES } from '../lib/preflight.mjs'
 import { hintTextFor, promptPresetInfo, PROMPT_PRESETS } from '../lib/prompts.mjs'
-import { sanitize } from '../lib/live-log.mjs'
+import { TASK_LINE_LIMIT, createLiveLog, promptTextOf, readLiveTail, sanitize, summarizeEvents } from '../lib/live-log.mjs'
 import { createOutcomeStore } from '../lib/outcomes.mjs'
 import {
   DEFAULTS,
@@ -70,7 +79,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.5.4')
+  assert.equal(pkg.version, '0.5.5-alpha.1')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes(`clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: '${pkg.version}' }`))
   assert.equal(pkg.meta.title, '多引擎子代理')
@@ -78,6 +87,8 @@ check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.dependencies?.['@deepseek-ai/dsh-subagent-acp'], '>=0.3.0-rc.1 <0.4.0-0')
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-subagent-acp'], undefined, 'DSH Desktop 不自动安装 peer，必须改为普通依赖')
   assert.ok(pkg.files.includes('lib/identity.mjs'))
+  assert.ok(pkg.files.includes('lib/platform.mjs'))
+  assert.ok(RUNTIME_FILES.includes('platform.mjs'))
   for (const file of pkg.files) {
     if (file.includes('*')) continue
     assert.ok(existsSync(join(root, file)), `包清单文件不存在: ${file}`)
@@ -563,6 +574,7 @@ check('Codex 原生二进制优先于 codex.js，子进程环境按入口设置'
     const binary = join(pkgDir, 'vendor', target.triple, 'bin', target.executable)
     mkdirSync(dirname(binary), { recursive: true })
     writeFileSync(binary, '')
+    if (process.platform !== 'win32') chmodSync(binary, 0o755)
     writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: target.packageName, version: '0.0.0' }))
     resolved = resolveCodexCommand()
     assert.ok(resolved !== null)
@@ -577,6 +589,7 @@ check('Codex 原生二进制优先于 codex.js，子进程环境按入口设置'
     mkdirSync(claudeDir, { recursive: true })
     const claudeExe = join(claudeDir, process.platform === 'win32' ? 'claude.exe' : 'claude')
     writeFileSync(claudeExe, '')
+    if (process.platform !== 'win32') chmodSync(claudeExe, 0o755)
     delete process.env.ANTIGRAVITY_CLAUDE
     process.env.PATH = claudeDir
     const claude = resolveClaudeCommand()
@@ -763,24 +776,323 @@ check('agy 入口优先使用 PATH（支持带引号目录），Windows 再回�
   }
 })
 
-check('会话覆盖传递宿主解析的绝对 agyPath，拒绝相对路径与 NUL', () => {
+check('会话覆盖传递宿主解析的绝对 agyPath / codexPath / claudePath，拒绝相对路径与 NUL', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-multi-agy-override-'))
   const savedHome = process.env.DSH_HOME
   process.env.DSH_HOME = dir
   try {
     const absolute = join(dir, 'custom', 'agy.exe')
-    writeSessionOverride({ enabled: true, engine: 'antigravity', agyPath: absolute })
-    assert.equal(readSessionOverride().agyPath, absolute)
-    writeSessionOverride({ enabled: true, engine: 'antigravity', agyPath: 'agy.exe' })
+    const codexAbs = join(dir, 'custom', 'codex.js')
+    const claudeAbs = join(dir, 'custom', 'claude')
+    writeSessionOverride({
+      enabled: true,
+      engine: 'antigravity',
+      agyPath: absolute,
+      codexPath: codexAbs,
+      claudePath: claudeAbs,
+    })
+    const got = readSessionOverride()
+    assert.equal(got.agyPath, absolute)
+    assert.equal(got.codexPath, codexAbs)
+    assert.equal(got.claudePath, claudeAbs)
+    writeSessionOverride({ enabled: true, engine: 'antigravity', agyPath: 'agy.exe', codexPath: 'codex', claudePath: 'claude' })
     assert.equal(readSessionOverride().agyPath, undefined)
-    writeSessionOverride({ enabled: true, engine: 'antigravity', agyPath: `${absolute}\0x` })
+    assert.equal(readSessionOverride().codexPath, undefined)
+    assert.equal(readSessionOverride().claudePath, undefined)
+    writeSessionOverride({
+      enabled: true,
+      engine: 'antigravity',
+      agyPath: `${absolute}\0x`,
+      codexPath: `${codexAbs}\0x`,
+      claudePath: `${claudeAbs}\0x`,
+    })
     assert.equal(readSessionOverride().agyPath, undefined)
+    assert.equal(readSessionOverride().codexPath, undefined)
+    assert.equal(readSessionOverride().claudePath, undefined)
   } finally {
     clearSessionOverride()
     if (savedHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = savedHome
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+check('跨平台 CLI 解析：macOS / Linux 的 Codex（symlink → codex.js → 原生包 / 回退）与 Claude / agy', () => {
+  // 1) macOS arm64：/opt/homebrew/bin/codex symlink → ../lib/node_modules/@openai/codex/bin/codex.js → 命中原生 darwin-arm64
+  const brewBin = '/opt/homebrew/bin/codex'
+  const brewJs = '/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js'
+  const darwinArmNative = '/opt/homebrew/lib/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex'
+  const codexArm = resolveCodexCommand({
+    platform: 'darwin',
+    arch: 'arm64',
+    home: '/Users/dev',
+    env: { PATH: '' },
+    isExecutable: (p) => p === brewBin || p === darwinArmNative,
+    fileExists: (p) => p === brewJs,
+    realpath: (p) => (p === brewBin ? brewJs : p),
+    execPath: '/Applications/DSH.app/Contents/MacOS/DSH',
+  })
+  assert.deepEqual(codexArm, { command: darwinArmNative, args: [], display: darwinArmNative })
+
+  // 2) macOS x64：无原生包时回退 asScript(codex.js)
+  const intelBin = '/usr/local/bin/codex'
+  const intelJs = '/usr/local/lib/node_modules/@openai/codex/bin/codex.js'
+  const codexX64Fallback = resolveCodexCommand({
+    platform: 'darwin',
+    arch: 'x64',
+    home: '/Users/dev',
+    env: { PATH: '/usr/local/bin' },
+    isExecutable: (p) => p === intelBin,
+    fileExists: (p) => p === intelJs,
+    realpath: (p) => (p === intelBin ? intelJs : p),
+    execPath: '/usr/local/bin/node',
+  })
+  assert.deepEqual(codexX64Fallback, { command: '/usr/local/bin/node', args: [intelJs], display: intelJs })
+
+  // 3) macOS x64：有原生包时命中 darwin-x64
+  const darwinX64Native = '/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex'
+  const codexX64Native = resolveCodexCommand({
+    platform: 'darwin',
+    arch: 'x64',
+    home: '/Users/dev',
+    env: { PATH: '/usr/local/bin' },
+    isExecutable: (p) => p === intelBin || p === darwinX64Native,
+    fileExists: (p) => p === intelJs,
+    realpath: (p) => (p === intelBin ? intelJs : p),
+  })
+  assert.deepEqual(codexX64Native, { command: darwinX64Native, args: [], display: darwinX64Native })
+
+  // 4) Linux x64：PATH 为空时命中 ~/.local/share/pnpm/codex 原生或 ../lib/node_modules 回退
+  const linuxNative = '/home/u/.local/share/pnpm/codex'
+  const codexLinuxDirect = resolveCodexCommand({
+    platform: 'linux',
+    arch: 'x64',
+    home: '/home/u',
+    env: { PATH: '' },
+    isExecutable: (p) => p === linuxNative,
+    fileExists: () => false,
+    realpath: (p) => p,
+  })
+  assert.deepEqual(codexLinuxDirect, { command: linuxNative, args: [], display: linuxNative })
+
+  const linuxJs = '/home/u/.npm-global/lib/node_modules/@openai/codex/bin/codex.js'
+  const linuxX64Bin = '/home/u/.npm-global/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
+  const codexLinuxPkg = resolveCodexCommand({
+    platform: 'linux',
+    arch: 'x64',
+    home: '/home/u',
+    env: { PATH: '' },
+    isExecutable: (p) => p === linuxX64Bin,
+    fileExists: (p) => p === linuxJs,
+    realpath: (p) => p,
+  })
+  assert.deepEqual(codexLinuxPkg, { command: linuxX64Bin, args: [], display: linuxX64Bin })
+
+  // 5) Claude macOS：原生 ~/.local/bin/claude 直连；npm symlink → cli.js 走 asScript
+  const claudeNative = '/Users/dev/.local/bin/claude'
+  assert.deepEqual(
+    resolveClaudeCommand({
+      platform: 'darwin',
+      home: '/Users/dev',
+      env: { PATH: '' },
+      isExecutable: (p) => p === claudeNative,
+      fileExists: () => false,
+      realpath: (p) => p,
+    }),
+    { command: claudeNative, args: [], display: claudeNative },
+  )
+  const claudeLink = '/opt/homebrew/bin/claude'
+  const claudeJs = '/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js'
+  assert.deepEqual(
+    resolveClaudeCommand({
+      platform: 'darwin',
+      home: '/Users/dev',
+      env: { PATH: '' },
+      isExecutable: (p) => p === claudeLink,
+      fileExists: (p) => p === claudeJs,
+      realpath: (p) => (p === claudeLink ? claudeJs : p),
+      execPath: '/opt/dsh/node',
+    }),
+    { command: '/opt/dsh/node', args: [claudeJs], display: claudeJs },
+  )
+
+  // 6) resolveCommandFromOverride：.js 走 asScript，原生直接返回，缺失返回 null
+  assert.deepEqual(
+    resolveCommandFromOverride('claude', claudeJs, {
+      platform: 'darwin',
+      fileExists: (p) => p === claudeJs,
+      execPath: '/opt/dsh/node',
+    }),
+    { command: '/opt/dsh/node', args: [claudeJs], display: claudeJs },
+  )
+  assert.deepEqual(
+    resolveCommandFromOverride('codex', brewJs, {
+      platform: 'darwin',
+      arch: 'arm64',
+      fileExists: (p) => p === brewJs,
+      isExecutable: (p) => p === darwinArmNative,
+      execPath: '/opt/dsh/node',
+    }),
+    { command: darwinArmNative, args: [], display: darwinArmNative },
+  )
+  assert.equal(
+    resolveCommandFromOverride('claude', '/missing/claude', {
+      platform: 'darwin',
+      isExecutable: () => false,
+      fileExists: () => false,
+    }),
+    null,
+  )
+
+  // 7) agy 非 Windows：先 ~/.gemini/bin/agy，再回退 macOS/Linux 常见目录
+  assert.equal(
+    resolveAgyExecutable({
+      platform: 'darwin',
+      home: '/Users/dev',
+      env: { PATH: '' },
+      isExecutable: (p) => p === '/opt/homebrew/bin/agy',
+    }),
+    '/opt/homebrew/bin/agy',
+  )
+  assert.equal(
+    resolveAgyExecutable({
+      platform: 'linux',
+      home: '/home/u',
+      env: { PATH: '' },
+      isExecutable: () => false,
+    }),
+    '/home/u/.gemini/bin/agy',
+  )
+
+  // 8) 目录与无执行位文件在 POSIX 下必须被排除
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-exec-check-'))
+  try {
+    const subDir = join(tmpDir, 'codex')
+    mkdirSync(subDir)
+    assert.equal(isExecutableFile(subDir), false, '同名目录不能当作可执行文件')
+    if (process.platform !== 'win32') {
+      const noExec = join(tmpDir, 'agy')
+      writeFileSync(noExec, '#!/bin/sh\n', { mode: 0o644 })
+      assert.equal(isExecutableFile(noExec), false, 'POSIX 下无 +x 权限的文件不能命中')
+      chmodSync(noExec, 0o755)
+      assert.equal(isExecutableFile(noExec), true, 'POSIX 下有 +x 权限的普通文件应命中')
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+check('cordis.patch.yml 改用宿主运行时启动 shim 且剥离原生 CLI 的 ELECTRON_RUN_AS_NODE', () => {
+  const patch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
+  assert.equal(
+    (patch.match(/command:\s*!!js\s*"process\.env\.DSH_NODE_EXECUTABLE \|\| process\.execPath"/g) || []).length,
+    3,
+    '三个 ACP provider 都应通过 !!js 指向宿主 Node/Electron',
+  )
+  assert.equal(
+    (patch.match(/ELECTRON_RUN_AS_NODE:\s*"1"/g) || []).length,
+    3,
+    '三个 ACP provider 都应注入 ELECTRON_RUN_AS_NODE="1"',
+  )
+  assert.ok(!/^\s*command:\s*node\s*$/m.test(patch), '不应再硬编码依赖 PATH 里的 node')
+  const shimSource = readFileSync(join(root, 'lib', 'shim.mjs'), 'utf8')
+  const quotaSource = readFileSync(join(root, 'lib', 'quota.mjs'), 'utf8')
+  const routesSource = readFileSync(join(root, 'lib', 'routes.mjs'), 'utf8')
+  assert.ok(shimSource.includes('buildChildEnv(null)'))
+  assert.ok(quotaSource.includes("buildChildEnv(null, { NO_COLOR: '1' })"))
+  assert.ok(routesSource.includes("buildChildEnv(null, { NO_COLOR: '1' })"))
+  assert.ok(routesSource.includes('cwd: homedir()'))
+})
+
+check('POSIX 回退目录：macOS pnpm / bun 与 nvm / fnm 版本目录（新版本优先）', () => {
+  const dirent = (name, kind = 'dir') => ({
+    name,
+    isDirectory: () => kind === 'dir',
+    isSymbolicLink: () => kind === 'symlink',
+  })
+  const dirs = posixFallbackDirs('darwin', '/Users/dev', {
+    readdirSync: (root) => {
+      if (root === '/Users/dev/.nvm/versions/node') {
+        return [dirent('v18.20.0'), dirent('v22.3.1'), dirent('v9.11.2'), dirent('v22.0.0-rc.1')]
+      }
+      if (root === '/Users/dev/.fnm/node-versions') return [dirent('v20.10.0', 'symlink')]
+      if (root === '/Users/dev/Library/Application Support/fnm/node-versions') return [dirent('v21.0.0')]
+      throw new Error('ENOENT')
+    },
+  })
+  assert.ok(dirs.includes('/Users/dev/Library/pnpm'), 'macOS pnpm 全局 bin 目录')
+  assert.ok(dirs.includes('/Users/dev/.bun/bin'), 'bun 全局 bin 目录')
+  const newest = dirs.indexOf('/Users/dev/.nvm/versions/node/v22.3.1/bin')
+  const older = dirs.indexOf('/Users/dev/.nvm/versions/node/v18.20.0/bin')
+  assert.ok(newest !== -1 && older !== -1, 'nvm 各版本 bin 目录应被发现')
+  assert.ok(newest < older, '新版本应排在旧版本之前')
+  assert.ok(dirs.indexOf('/Users/dev/.nvm/versions/node/v9.11.2/bin') > older, '版本号按数值而不是字符串排序')
+  const prerelease = dirs.indexOf('/Users/dev/.nvm/versions/node/v22.0.0-rc.1/bin')
+  assert.ok(newest < prerelease && prerelease < older, '同版本号预发布排在正式版之后、旧大版本之前')
+  assert.ok(dirs.includes('/Users/dev/.fnm/node-versions/v20.10.0/installation/bin'), 'fnm 安装目录（symlink 版本目录）')
+  assert.ok(
+    dirs.includes('/Users/dev/Library/Application Support/fnm/node-versions/v21.0.0/installation/bin'),
+    'macOS 新版 fnm 默认目录',
+  )
+  // Windows 不产生 POSIX 回退目录
+  assert.deepEqual(posixFallbackDirs('win32', 'C:\\Users\\dev'), [])
+})
+
+await checkAsync('terminateProcessTree：Windows 走 taskkill，POSIX 走 -pid TERM → 升级 SIGKILL 与同步 KILL', async () => {
+  // Windows 路径
+  const winCalls = []
+  let winKilled = false
+  await terminateProcessTree(
+    { pid: 4321, kill: () => { winKilled = true } },
+    {
+      platform: 'win32',
+      spawnSync: (cmd, args) => { winCalls.push([cmd, args]) },
+    },
+  )
+  assert.deepEqual(winCalls, [['taskkill', ['/PID', '4321', '/T', '/F']]])
+  assert.equal(winKilled, true)
+
+  // POSIX 同步路径（process.on('exit')）直接发 SIGKILL 给 -pid
+  const syncSignals = []
+  await terminateProcessTree(
+    { pid: 999, kill: () => {} },
+    {
+      platform: 'darwin',
+      sync: true,
+      kill: (pid, sig) => { syncSignals.push([pid, sig]) },
+    },
+  )
+  assert.deepEqual(syncSignals, [[-999, 'SIGKILL']])
+
+  // POSIX 异步路径：先 SIGTERM，不退则在 graceMs 后升级 SIGKILL
+  const asyncSignals = []
+  let alive = true
+  const fakeChild = {
+    pid: 777,
+    exitCode: null,
+    signalCode: null,
+    on() {},
+    off() {},
+    kill() {},
+  }
+  await terminateProcessTree(fakeChild, {
+    platform: 'linux',
+    graceMs: 60,
+    hardTimeoutMs: 60,
+    kill: (pid, sig) => {
+      if (sig === 0) {
+        if (!alive) {
+          const err = new Error('ESRCH')
+          err.code = 'ESRCH'
+          throw err
+        }
+        return
+      }
+      asyncSignals.push([pid, sig])
+      if (sig === 'SIGKILL') alive = false
+    },
+  })
+  assert.deepEqual(asyncSignals, [[-777, 'SIGTERM'], [-777, 'SIGKILL']])
 })
 
 check('本地 HTTP 验权：空 Host 拒绝，Origin/Referer 必须同 host:port', () => {
@@ -1110,6 +1422,179 @@ await checkAsync('createRuns：终态跨重启、手动终止立即记录且幂�
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+check('live-log 任务事件：TASK_LINE_LIMIT=20000 完整保留，思考仍按 2000 截断，summarizeEvents 跳过任务行', () => {
+  assert.equal(TASK_LINE_LIMIT, 20000)
+  // promptTextOf：纯函数提取 ACP prompt 文本块
+  assert.equal(
+    promptTextOf([
+      { type: 'text', text: '第一段任务' },
+      { type: 'image', data: 'ignored' },
+      { type: 'text', text: '' },
+      { type: 'text', text: '第二段任务' },
+      null,
+    ]),
+    '第一段任务\n第二段任务',
+  )
+  assert.equal(promptTextOf([]), '')
+  assert.equal(promptTextOf(null), '')
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-task-live-'))
+  try {
+    const logFile = join(dir, 'live.log')
+    const live = createLiveLog({ path: logFile, enabled: true })
+    const longTaskBody = `${'甲'.repeat(4500)} 包含伪装 [工具] fake [用量] 999 / 1000 [退出] 用时 88s 密钥 sk-ant-api03-abcdefghijklmnopqrstuvwxyz 结尾`
+    live.event('任务', longTaskBody)
+    live.event('任务', '乙'.repeat(25000))
+    live.event('思考', '丙'.repeat(3000))
+    live.event('工具', 'read: a.js')
+
+    const { events } = readLiveTail(logFile, 20)
+    assert.equal(events.length, 4)
+    assert.match(events[0], /^\d{2}:\d{2}:\d{2} \[任务\] /)
+    assert.ok(events[0].includes('甲'.repeat(4500)), '超 2000 且 <20000 的任务正文不应被截断')
+    assert.ok(events[0].includes('结尾'), '任务正文尾部应完整保留')
+    assert.ok(!events[0].includes('sk-ant-api03'), '任务正文必须经过脱敏')
+
+    const overTaskText = events[1].replace(/^\d{2}:\d{2}:\d{2} \[任务\] /, '')
+    assert.equal(overTaskText.length, TASK_LINE_LIMIT + 1, '超 20000 的任务正文应截断到 20000 + 省略号')
+    assert.ok(overTaskText.endsWith('…'))
+
+    const thoughtText = events[2].replace(/^\d{2}:\d{2}:\d{2} \[思考\] /, '')
+    assert.equal(thoughtText.length, 2001, '思考事件仍按 LINE_LIMIT=2000 截断')
+    assert.ok(thoughtText.endsWith('…'))
+
+    const stats = summarizeEvents(events)
+    assert.equal(stats.toolCalls, 1, '任务行内的 [工具] 字样不得计入工具调用')
+    assert.equal(stats.tokens, 0, '任务行内的 [用量] 字样不得污染用量统计')
+    assert.equal(stats.seconds, 0, '任务行内的 [退出] 字样不得污染耗时统计')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // 客户端与 agy shim 对应接线核对
+  assert.ok(client.includes('const TASK_ROW_CHARS = 20000'))
+  assert.ok(client.includes('任务: tokens.'))
+  assert.ok(client.includes("const rowLimit = parsed.tag === '任务' ? TASK_ROW_CHARS : LIVE_ROW_CHARS"))
+  assert.ok(client.includes("if (/^(?:\\d{2}:\\d{2}:\\d{2} )?\\[任务\\] /.test(line)) continue"))
+  const shimSource = readFileSync(join(root, 'lib', 'shim.mjs'), 'utf8')
+  assert.ok(shimSource.includes('promptTextOf(parsed.params?.prompt)'))
+  assert.ok(shimSource.includes("live.event('任务', taskText)"))
+})
+
+await checkAsync('shim-cli 真实运行：启动假 CLI 后在 [启动] 之后写入 [任务] 行', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-shim-task-'))
+  const dshHome = join(dir, 'dsh-home')
+  const liveFile = join(dshHome, 'antigravity-live.log')
+  const readyFile = join(dir, 'ready.txt')
+  const fakeCli = join(dir, 'fake-claude.js')
+  mkdirSync(dshHome, { recursive: true })
+  writeFileSync(
+    join(dshHome, 'antigravity-subagent.json'),
+    JSON.stringify({ enabled: true, permission: 'allow', liveLog: true, acpLog: false }),
+    'utf8',
+  )
+  writeFileSync(
+    fakeCli,
+    [
+      "const { writeFileSync } = require('node:fs');",
+      "process.on('SIGTERM', () => process.exit(0));",
+      `writeFileSync(${JSON.stringify(readyFile)}, String(process.pid), 'utf8');`,
+      'setInterval(() => {}, 10000);',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  let shim = null
+  let spawnError = null
+  let fakePid = 0
+  try {
+    try {
+      shim = spawn(process.execPath, [join(root, 'lib', 'shim-cli.mjs'), 'claude'], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          DSH_HOME: dshHome,
+          ANTIGRAVITY_CLAUDE: fakeCli,
+          ANTIGRAVITY_LIVE_LOG: liveFile,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      // Windows workspace-write 沙箱内不能创建带管道的子进程（uv_spawn EPERM）。
+      // 这是测试宿主的限制，不是插件逻辑；无沙箱的本机终端与 CI 会真正执行此用例。
+      if (error?.code === 'EPERM') {
+        console.log('       skip 当前沙箱禁止带管道子进程（EPERM），该集成用例交由无沙箱环境 / CI 运行')
+        return
+      }
+      throw error
+    }
+    shim.on('error', (error) => {
+      spawnError = error
+    })
+    const promptBody = '请检查模块边界\n第二行包含 [工具] 文本与 [启动] 文本'
+    shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } })}\n`)
+    shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir, mcpServers: [] } })}\n`)
+    shim.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: 's', prompt: [{ type: 'text', text: promptBody }] },
+      })}\n`,
+    )
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline && spawnError === null && !existsSync(readyFile)) {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    if (spawnError !== null) {
+      if (spawnError.code === 'EPERM') {
+        console.log('       skip 当前沙箱禁止带管道子进程（EPERM），该集成用例交由无沙箱环境 / CI 运行')
+        return
+      }
+      throw spawnError
+    }
+    assert.ok(existsSync(readyFile), '假 CLI 应被 shim-cli 成功启动并写出就绪文件')
+    fakePid = Number.parseInt(readFileSync(readyFile, 'utf8').trim(), 10) || 0
+
+    const { events } = readLiveTail(liveFile, 50)
+    const startIdx = events.findIndex((line) => /^\d{2}:\d{2}:\d{2} \[启动\] /.test(line))
+    const taskIdx = events.findIndex((line) => /^\d{2}:\d{2}:\d{2} \[任务\] /.test(line))
+    assert.ok(startIdx >= 0, `应记录 [启动] 行，实际：${JSON.stringify(events)}`)
+    assert.ok(taskIdx > startIdx, `[任务] 行必须位于 [启动] 之后，startIdx=${startIdx} taskIdx=${taskIdx}`)
+    assert.ok(events[taskIdx].includes('请检查模块边界 第二行包含 [工具] 文本与 [启动] 文本'))
+    assert.equal(summarizeEvents(events).toolCalls, 0)
+
+    shim.stdin.end()
+    await new Promise((resolve) => {
+      if (shim.exitCode !== null || shim.signalCode !== null) {
+        resolve()
+        return
+      }
+      const timer = setTimeout(resolve, 3000)
+      shim.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  } finally {
+    try { shim?.kill('SIGKILL') } catch { /* ignore */ }
+    if (fakePid > 0) {
+      try { process.kill(fakePid, 'SIGKILL') } catch { /* ignore */ }
+    }
+    // Windows 上进程释放文件句柄可能有几十毫秒延迟，做短暂重试清理临时目录
+    for (let i = 0; i < 10; i += 1) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+        break
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+    }
   }
 })
 
