@@ -50,6 +50,68 @@ async function checkAsync(name, body) {
 
 console.log('dsh-multi-subagent 诊断与迁移自测')
 
+/** 等待 shim 对指定 JSON-RPC id 的响应（shim 在 stdin 结束前不会自行退出）。 */
+function waitForPromptResponse(shim, id, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let buffer = ''
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      shim.stdout.off('data', onData)
+      shim.off('error', onError)
+      shim.off('close', onClose)
+      fn(value)
+    }
+    const timer = setTimeout(() => finish(reject, new Error('等待 shim 响应超时')), timeoutMs)
+    const onData = (chunk) => {
+      buffer += chunk
+      for (;;) {
+        const newline = buffer.indexOf('\n')
+        if (newline < 0) break
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        if (line === '') continue
+        let message
+        try {
+          message = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (message && message.id === id) finish(resolve, message)
+      }
+    }
+    const onError = (error) => finish(reject, error)
+    const onClose = () => finish(reject, new Error('shim 提前退出，未收到 prompt 响应'))
+    shim.stdout.setEncoding('utf8')
+    shim.stdout.on('data', onData)
+    shim.once('error', onError)
+    shim.once('close', onClose)
+  })
+}
+
+function waitForExit(shim, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    if (shim.exitCode !== null || shim.signalCode !== null) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(() => {
+      try {
+        shim.kill()
+      } catch {
+        /* ignore */
+      }
+      resolve()
+    }, timeoutMs)
+    shim.once('close', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
 check('失败分类矩阵：未登录 / API Key / 配额 / 限流 / 模型 / 网络 / CLI / 权限 / 空输出', () => {
   const login = diagnoseFailure({ engine: 'codex', error: new Error('Error: not logged in. Please run codex login.') })
   assert.equal(login.code, 'AUTH_NOT_LOGGED_IN')
@@ -531,37 +593,13 @@ await checkAsync('shim-cli 真实失败：假 Codex CLI 的未登录错误写入
       }
       throw error
     }
+    const responsePromise = waitForPromptResponse(shim, 3)
     shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } })}\n`)
     shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir, mcpServers: [] } })}\n`)
     shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 's', prompt: [{ type: 'text', text: '检查项目' }] } })}\n`)
-    let stdout = ''
-    shim.stdout.setEncoding('utf8')
-    shim.stdout.on('data', (chunk) => {
-      stdout += chunk
-    })
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('shim-cli 集成测试超时')), 10_000)
-      shim.once('close', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      shim.once('error', (error) => {
-        clearTimeout(timer)
-        reject(error)
-      })
-    })
-    const response = stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        try {
-          return JSON.parse(line)
-        } catch {
-          return null
-        }
-      })
-      .find((message) => message && message.id === 3)
+    const response = await responsePromise
+    shim.stdin.end()
+    await waitForExit(shim)
     assert.equal(response?.result?.stopReason, 'refusal')
     const diagnostic = readRunDiagnostic('diagshim1234', { dir: join(dshHome, 'multi-subagent-runtime') })
     assert.ok(diagnostic, 'shim-cli 应写出 diag-<runTag>.json')
@@ -639,37 +677,13 @@ await checkAsync('shim-cli 续接遇限流：不重试新会话、不销毁已�
       }
       throw error
     }
+    const responsePromise = waitForPromptResponse(shim, 3)
     shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } })}\n`)
     shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir, mcpServers: [] } })}\n`)
     shim.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 's', prompt: [{ type: 'text', text: '继续任务' }] } })}\n`)
-    let stdout = ''
-    shim.stdout.setEncoding('utf8')
-    shim.stdout.on('data', (chunk) => {
-      stdout += chunk
-    })
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('shim-cli 限流用例超时')), 10_000)
-      shim.once('close', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      shim.once('error', (error) => {
-        clearTimeout(timer)
-        reject(error)
-      })
-    })
-    const response = stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        try {
-          return JSON.parse(line)
-        } catch {
-          return null
-        }
-      })
-      .find((message) => message && message.id === 3)
+    const response = await responsePromise
+    shim.stdin.end()
+    await waitForExit(shim)
     assert.equal(response?.result?.stopReason, 'refusal')
     assert.equal(readFileSync(countFile, 'utf8'), '1', '非会话失效的失败不得重试新会话')
     const diagnostic = readRunDiagnostic('ratelimit123', { dir: join(dshHome, 'multi-subagent-runtime') })
