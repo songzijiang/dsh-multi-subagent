@@ -2,7 +2,17 @@
 
 把本机 **Antigravity CLI（agy）/ OpenAI Codex CLI / Claude Code CLI** 接成 DSH 的外部子代理。输入框工具行左侧的图标随当前引擎切换；面板可设开关、引擎、权限、模型与思考强度、调用倾向。三个引擎共用 `ext_subagent`、`ext_subagent_status` 与 `ext_subagent_reply` 三个工具。
 
-要求 Node.js 20+、DSH `^0.3.0-rc.4`，随包安装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 Windows、macOS、Linux：Windows 已完成真机端到端验证；Linux / Windows 在每次 push 与 PR 跑 CI，macOS 在每日定时与手动触发的 CI 中验证。
+要求 Node.js 20+、DSH `^0.3.0-rc.4`，随包安装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 Windows、macOS、Linux。
+
+## 平台支持
+
+三个引擎在三个平台上都可用；面板设置、同会话续接、权限控制、`ask_main_agent` 与失败诊断共用同一套逻辑。平台差异与验证程度如下：
+
+| 平台 | 验证程度 | 平台差异 |
+|---|---|---|
+| Windows | 真机端到端验证通过；每次 push / PR 跑 CI | 自动给 `app.asar` 补步骤头分类逻辑；查询模型、额度与运行不弹控制台窗；`taskkill /T /F` 回收进程树 |
+| Linux | 每次 push / PR 跑 CI，尚无真机验证记录 | 默认不改 `app.asar`，步骤头为通用文案；按 POSIX 可执行位校验 CLI；`SIGTERM → SIGKILL` 整组回收进程 |
+| macOS | 纳入每日定时与手动触发的 CI，尚无真机验证记录 | 同 Linux，另扫描 Homebrew 等 macOS 常见目录 |
 
 ## 引擎
 
@@ -20,10 +30,10 @@
   - `reject` 下 Antigravity 拒绝全部工具授权（只放行 `ask_main_agent`），Codex 用只读沙箱，Claude 用 `dontAsk` 且只允许 `ask_main_agent`。
   - 字段缺失时按新装默认；字段值非法（手改坏了）按 `reject`；设置文件损坏或不可读时回退为关闭 + `reject`。
 - **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID。
-- **启动**：三个 ACP 后端都用宿主 Node（`DSH_NODE_EXECUTABLE || process.execPath`，配合 `ELECTRON_RUN_AS_NODE=1`）启动 shim，不依赖子进程 `PATH` 里的 `node`。启动原生 CLI 时自动剔除 `ELECTRON_RUN_AS_NODE`。Windows 上查询模型、额度、运行都不弹控制台窗。
-- **CLI 入口发现**：新环境变量优先，其次 `PATH`，再查各平台常见目录（`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.gemini/bin`、nvm/fnm 等）。Windows 的 agy 还会回退 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe`；Codex 优先解析原生平台二进制，找不到再回退 `codex.js`；Claude 的 npm 包装脚本经宿主 Node 启动。宿主的当前会话覆盖文件会把已解析的绝对路径传给 shim，避免两边 `PATH` 不一致。
+- **启动与进程清理**：三个 ACP 后端都用宿主 Node（`DSH_NODE_EXECUTABLE || process.execPath`，配合 `ELECTRON_RUN_AS_NODE=1`）启动 shim，不依赖子进程 `PATH` 里的 `node`。启动原生 CLI 时自动剔除 `ELECTRON_RUN_AS_NODE`。Windows 上查询模型、额度、运行都不弹控制台窗，终止进程树走 `taskkill /T /F`；macOS / Linux 以独立进程组启动子 CLI，终止时先发 `SIGTERM`，超时升级 `SIGKILL` 整组回收。
+- **CLI 入口发现**：新环境变量优先，其次 `PATH`，再查各平台常见目录。Windows 的 agy 还会回退 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe`；macOS / Linux 额外扫描 `/usr/local/bin`、`~/.local/bin`、pnpm / bun / volta 与 nvm / fnm 版本目录（macOS 另含 `/opt/homebrew/bin`、asdf / mise），并按 POSIX 可执行位校验，agy 另回退 `~/.gemini/bin/agy`。Codex 覆盖 win32 / darwin / linux × x64 / arm64 六种平台包，优先直连原生二进制，找不到再回退 `codex.js`；Claude 原生二进制直连，npm 包装脚本（含 POSIX symlink 指向 `cli.js` / `cli-wrapper.cjs`）经宿主 Node 启动。宿主的当前会话覆盖文件会把已解析的绝对路径传给 shim，避免两边 `PATH` 不一致。
 - **额度显示**：Antigravity 走 `/quota`；Codex 官方账号走 app-server 的 `account/rateLimits/read`；Claude 官方账号读取 `~/.claude.json` 的 `cachedUsageUtilization`（过期、换号或窗口已重置时提示去 `/usage` 刷新）；指向 DeepSeek API 时显示该账户余额。API Key 按量计费不显示订阅窗口，第三方网关没有额度接口时显示中性提示。额度只用于显示；运行前的红点拦截只针对 Antigravity，不阻断 Codex / Claude。
-- **步骤头**：Windows 上会检测并原地给 DSH 聊天前端的 `app.asar` 补分类逻辑，让过程组显示「正在调用 Codex / Claude Code / Antigravity」；macOS / Linux 默认不改 `app.asar`（避免破坏签名/只读封装），步骤头保持通用文案。首次实际写入后需要完全重启 DSH。
+- **步骤头**：仅 Windows 默认检测并原地给 DSH 聊天前端的 `app.asar` 补分类逻辑，让过程组显示「正在调用 Codex / Claude Code / Antigravity」，首次实际写入后需要完全重启 DSH；macOS / Linux 默认不改 `app.asar`（避免破坏签名/只读封装），步骤头保持通用文案。
 
 ## 工具
 
@@ -173,7 +183,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 - 外部子代理会话按「DSH 会话 + 当前引擎」续接；`fresh=true` 开新会话。除 `ask_main_agent` → `ext_subagent_reply` 外，单次运行进行中不能追加任意消息。
 - 运行中卡片的引擎从 `/runs` 按 `callId` 获取，结果阶段从工具结果 metadata 获取。
 - Windows 上 agy 的终端沙箱受系统限制；`allow` 模式下子代理的写/执行没有额外沙箱兜底，权限请谨慎设置。
-- Codex / Claude CLI 需要各自已登录并可从 PATH 找到（或通过 `MULTI_SUBAGENT_*` 环境变量覆盖入口）。
+- Codex / Claude CLI 需要各自已登录，可从 `PATH` 或平台常见安装目录找到（或通过 `MULTI_SUBAGENT_*` 环境变量覆盖入口）。
 - `/runs` 无 `sid` 的列表用于全局右侧分栏，会包含其他会话的运行标题/名称；它只绑定本机环回同源请求，不是多用户鉴权接口。
 
 ## 开发自测
@@ -182,6 +192,6 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 node tools/ci.mjs
 ```
 
-统一入口会 `--check` 所有 `lib/*.mjs`、`lib/client.js`、`index.js` 与 `tools/*.mjs`，并自动运行 `tools/*-selftest.mjs`（含失败诊断、门禁披露、步骤分类合成 asar 回滚、迁移与旧会话映射）。修改 `lib/step-category.mjs` 后请用真实 `app.asar` 的临时副本验证旧补丁升级与回退；工具与 API 的旧会话兼容标识不属于改名范围。
+统一入口会 `--check` 所有 `lib/*.mjs`、`lib/client.js`、`index.js` 与 `tools/*.mjs`，并自动运行 `tools/*-selftest.mjs`（含跨平台入口解析、POSIX 进程组回收、失败诊断、门禁披露、步骤分类合成 asar 回滚、迁移与旧会话映射）。其中 `tools/posix-process-tree-selftest.mjs` 仅在 macOS / Linux 运行，Windows 上自动跳过。修改 `lib/step-category.mjs` 后请用真实 `app.asar` 的临时副本验证旧补丁升级与回退；工具与 API 的旧会话兼容标识不属于改名范围。
 
 真实 CLI 冒烟（可选，会消耗额度）：`node tools/ask-cli-smoke.mjs claude|codex|agy`、`node tools/ask-shim-smoke.mjs claude|codex|antigravity`。
