@@ -77,6 +77,11 @@ check('agy 权限识别：只认 call_mcp_tool + ServerName=dsh + ToolName=ask_m
   assert.equal(isAskMcpPermission({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'dsh', ToolName: 'other' } } }), false)
   assert.equal(isAskMcpPermission({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'evil', ToolName: 'ask_main_agent' } } }), false)
   assert.equal(isAskMcpPermission({ toolCall: { name: 'run_command', args: { Command: 'del *' }, title: 'Run command' } }), false)
+  assert.equal(
+    isAskMcpPermission({ toolCall: { name: 'run_command', args: { ServerName: 'dsh', ToolName: 'ask_main_agent' } } }),
+    false,
+    '非 call_mcp_tool 的工具即使伪造同名 args 也不能被只读档放行',
+  )
   assert.equal(isAskMcpPermission({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'dsh', ToolName: 'mcp_client' } } }), false)
   assert.equal(isAskMcpPermission({ toolCall: { name: 'call_mcp_tool', title: 'MCP Tool ask_main_agent' } }), false)
   assert.equal(isAskMcpPermission(null), false)

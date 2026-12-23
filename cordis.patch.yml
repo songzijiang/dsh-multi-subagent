@@ -11,18 +11,18 @@
 #
 # 三个 ACP 条目使用包内子路径 dsh-multi-subagent/acp-<engine>（lib/acp-engine.mjs 具名透传官方实现）；
 # 这样插件详情的「包含的组件」能按引擎显示独立名称（locale/acp-<engine>/），而不是三行同名
-# 「ACP 子智能体后端」。entry id 与显示名一致；providerName 里的 antigravity 前缀仍是历史内部标识，
-# 保持不变以兼容已有会话。旧 profile 若对 subagent-acp-antigravity-codex / -claude 做过行级覆写，
-# 需把 id 换成新值（config 与 name 不变）。
+# 「ACP 子智能体后端」。entry id 与显示名一致；providerName 里的 antigravity 前缀是兼容已有会话
+# 的稳定标识，不改名（详见 README「命名与兼容」）。旧 profile 若对 subagent-acp-antigravity-codex /
+# -claude 做过行级覆写，需把 id 换成新值（config 与 name 不变）。
 #
 # 为什么不写死插件目录：provider 的 args 用 !!js 在激活时读进程环境拼路径，指向
-# $DSH_HOME/antigravity-runtime/shim.mjs；宿主半边 apply 时把 shim 及其 RUNTIME_FILES 里的
+# $DSH_HOME/multi-subagent-runtime/shim.mjs；宿主半边 apply 时把 shim 及其 RUNTIME_FILES 里的
 # 运行时依赖（settings.mjs、engines.mjs、platform.mjs、live-log.mjs 等）展开到那里。
 # 这样插件装在哪、用 link 还是 npm 安装都不影响。
 #
 # 可按需改：
 #   command       跑 shim 的运行时（默认取宿主 DSH_NODE_EXECUTABLE 或 process.execPath，配合 ELECTRON_RUN_AS_NODE=1，不依赖 PATH 里的 node）
-#   env.ANTIGRAVITY_AGY   覆盖 agy 路径（默认先查 PATH，再回退各平台常见目录与 ~/.gemini/bin）
+#   env.MULTI_SUBAGENT_AGY 覆盖 agy 路径（兼容旧名 ANTIGRAVITY_AGY；默认先查 PATH，再回退常见目录）
 #   permission    这里写 reject 只是兜底；实际决策由 shim 按设置文件应答
 - insert:
     - id: subagent-acp-antigravity
@@ -31,7 +31,7 @@
         providerName: antigravity
         command: !!js "process.env.DSH_NODE_EXECUTABLE || process.execPath"
         args:
-          - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/antigravity-runtime/shim.mjs')"
+          - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/multi-subagent-runtime/shim.mjs')"
         env:
           ELECTRON_RUN_AS_NODE: "1"
         permission: reject
@@ -41,7 +41,7 @@
         providerName: antigravity-codex
         command: !!js "process.env.DSH_NODE_EXECUTABLE || process.execPath"
         args:
-          - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/antigravity-runtime/shim-cli.mjs')"
+          - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/multi-subagent-runtime/shim-cli.mjs')"
           - codex
         env:
           ELECTRON_RUN_AS_NODE: "1"
@@ -52,7 +52,7 @@
         providerName: antigravity-claude
         command: !!js "process.env.DSH_NODE_EXECUTABLE || process.execPath"
         args:
-          - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/antigravity-runtime/shim-cli.mjs')"
+          - !!js "((process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/multi-subagent-runtime/shim-cli.mjs')"
           - claude
         env:
           ELECTRON_RUN_AS_NODE: "1"

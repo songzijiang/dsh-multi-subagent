@@ -86,7 +86,7 @@ async function verifyShimTeardown(label, shimFile, shimArgs, setupEnv, sendTrigg
   const dshHome = join(caseDir, 'dsh-home')
   mkdirSync(dshHome, { recursive: true })
   writeFileSync(
-    join(dshHome, 'antigravity-subagent.json'),
+    join(dshHome, 'multi-subagent.json'),
     JSON.stringify({ enabled: true, permission: 'allow', liveLog: false, acpLog: false }),
     'utf8',
   )

@@ -43,28 +43,7 @@ jobs:
           node -e "const p=require('./package.json');const tag=process.env.GITHUB_REF_NAME.replace(/^v/,'');if(p.version!==tag){console.error('tag '+tag+' != package.json '+p.version);process.exit(1)}"
 
       - name: Syntax checks and self-tests
-        run: |
-          node --check index.js
-          node --check lib/acp-engine.mjs
-          node --check lib/acp-loader.mjs
-          node --check lib/ask-inject.mjs
-          node --check lib/ask-main.mjs
-          node --check lib/engines.mjs
-          node --check lib/platform.mjs
-          node --check lib/cli-models.mjs
-          node --check lib/cli-quota.mjs
-          node --check lib/shim-cli.mjs
-          node --check lib/shim.mjs
-          node --check lib/preflight.mjs
-          node --check lib/welcome.mjs
-          node --check lib/client.js
-          node tools/multi-subagent-selftest.mjs
-          node tools/ask-main-selftest.mjs
-          node tools/ask-shim-args-selftest.mjs
-          node tools/status-selftest.mjs
-          node tools/agy-category-selftest.mjs
-          node tools/preflight-selftest.mjs
-          node tools/posix-process-tree-selftest.mjs
+        run: node tools/ci.mjs
 
       - name: Promote npm dist-tag to latest
         if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dist_tag_action == 'promote-latest' }}

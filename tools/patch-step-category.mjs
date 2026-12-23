@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * 「agy 子代理」步骤分类补丁的命令行入口。核心逻辑在 ../lib/agy-category.mjs，
+ * 外部子代理步骤分类补丁的命令行入口。核心逻辑在 ../lib/step-category.mjs，
  * 插件加载时也会调用同一份核心逻辑自动检测/应用。
  *
  * 用法（Node 20+）：
- *   node patch-agy-category.mjs --status [app.asar]
- *   node patch-agy-category.mjs --build  [app.asar] [out.asar]
- *   node patch-agy-category.mjs --apply  [app.asar]
- *   node patch-agy-category.mjs --revert [app.asar]
+ *   node patch-step-category.mjs --status [app.asar]
+ *   node patch-step-category.mjs --build  [app.asar] [out.asar]
+ *   node patch-step-category.mjs --apply  [app.asar]
+ *   node patch-step-category.mjs --revert [app.asar]
  *
  * app.asar 省略时自动定位当前 DSH 安装（DSH_INSTALL_DIR / 可执行文件旁的 resources）。
  * --apply 现在是原地写入，DSH 运行中也能用；写入前按版本备份，失败自动回滚。
@@ -17,15 +17,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   buildPatchedAsar,
-  inspectAgyCategory,
-  applyAgyCategoryInPlace,
+  inspectStepCategory,
+  applyStepCategoryInPlace,
   resolveDshAsar,
-  revertAgyCategoryInPlace,
+  revertStepCategoryInPlace,
   verifyPatchedAsar,
-} from '../lib/agy-category.mjs'
+} from '../lib/step-category.mjs'
 
 function fail(message) {
-  console.error('patch-agy-category: ' + message)
+  console.error('patch-step-category: ' + message)
   process.exit(1)
 }
 
@@ -42,7 +42,7 @@ if (!fs.existsSync(asarPath)) fail('找不到 app.asar: ' + asarPath)
 
 try {
   if (mode === '--status') {
-    const state = inspectAgyCategory(asarPath)
+    const state = inspectStepCategory(asarPath)
     console.log(JSON.stringify({
       asar: asarPath,
       dshVersion: state.version ?? 'unknown',
@@ -52,22 +52,22 @@ try {
       ...(state.reason ? { reason: state.reason } : {}),
     }, null, 2))
   } else if (mode === '--build') {
-    const current = inspectAgyCategory(asarPath)
+    const current = inspectStepCategory(asarPath)
     if (current.state === 'patched') fail('这份 app.asar 已经打过补丁: ' + asarPath)
     if (current.state === 'incompatible') fail('当前 DSH 聊天前端与补丁锚点不匹配: ' + current.reason)
-    const outPath = positional[1] ? path.resolve(positional[1]) : asarPath + '.agy-patch.new'
+    const outPath = positional[1] ? path.resolve(positional[1]) : asarPath + '.step-patch.new'
     const info = buildPatchedAsar(asarPath, outPath)
     verifyPatchedAsar(outPath)
     console.log(JSON.stringify({ built: outPath, ...info }, null, 2))
   } else if (mode === '--apply') {
-    const result = applyAgyCategoryInPlace(asarPath)
+    const result = applyStepCategoryInPlace(asarPath)
     console.log(JSON.stringify({ asar: asarPath, ...result }, null, 2))
     if (result.status === 'incompatible') {
       console.error('当前 DSH 聊天前端与补丁锚点不匹配，已跳过；等待插件新版本适配。')
       process.exitCode = 2
     }
   } else if (mode === '--revert') {
-    const result = revertAgyCategoryInPlace(asarPath)
+    const result = revertStepCategoryInPlace(asarPath)
     console.log(JSON.stringify({ asar: asarPath, ...result }, null, 2))
   }
 } catch (error) {

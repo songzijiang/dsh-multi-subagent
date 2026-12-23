@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createAskHub } from './lib/ask-main.mjs'
 import { createSubagentTools } from './lib/delegate.mjs'
+import { cleanupRunDiagnostics } from './lib/diagnostics.mjs'
 import { createDisclosure } from './lib/gate.mjs'
 import { ASK_MCP_PATH, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
 import { sanitize } from './lib/live-log.mjs'
@@ -29,6 +30,7 @@ import { setCliQuotaLogger } from './lib/cli-quota.mjs'
 import { setModelLogger } from './lib/cli-models.mjs'
 import { setQuotaLogger } from './lib/quota.mjs'
 import { mountStateRoutes } from './lib/routes.mjs'
+import { migrateLegacyState } from './lib/state-migration.mjs'
 import { createStatusTool } from './lib/status.mjs'
 import { createWelcomeStore } from './lib/welcome.mjs'
 import {
@@ -42,9 +44,11 @@ import {
   messageOf,
   normalizeCustomPrompt,
   saveSettings,
-  settingsPath,
+  stateDir,
+  runtimeDirPath,
+  hostLogPath,
 } from './lib/settings.mjs'
-import { ensureAgyCategory } from './lib/agy-category.mjs'
+import { ensureStepCategory } from './lib/step-category.mjs'
 
 export const name = 'multi-subagent'
 export const inject = ['tools']
@@ -198,7 +202,7 @@ export function createRuns(log) {
   // 终态历史跨重启保留，右侧面板才能把已完成/失败/终止的任务画成对应图标。
   let outcomeFile
   try {
-    outcomeFile = join(dirname(settingsPath()), 'antigravity-subagent-outcomes.json')
+    outcomeFile = join(stateDir(), 'multi-subagent-outcomes.json')
   } catch {
     outcomeFile = undefined
   }
@@ -372,6 +376,7 @@ export function createRuns(log) {
         name: typeof meta.name === 'string' ? meta.name : source.name,
         engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
         mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
+        ...(meta.diagnosis && typeof meta.diagnosis === 'object' ? { diagnosis: meta.diagnosis } : {}),
       })
       if (run !== undefined) {
         remember(run)
@@ -429,7 +434,7 @@ export function createRuns(log) {
 }
 
 /**
- * shim 运行时在 $DSH_HOME 下的展开目录。
+ * shim 运行时在 $DSH_HOME 下的展开目录（multi-subagent-runtime）。
  *
  * cordis.patch.yml 里 provider 的 args 用 !!js 读 process.env.DSH_HOME 拼出这个路径，
  * 所以插件装在哪里都不影响 provider 找到 shim；这里在启动时把 shim 及其两个相对依赖
@@ -438,7 +443,7 @@ export function createRuns(log) {
 function prepareRuntime(log) {
   try {
     const sourceDir = join(dirname(fileURLToPath(import.meta.url)), 'lib')
-    const targetDir = join(dirname(settingsPath()), 'antigravity-runtime')
+    const targetDir = runtimeDirPath()
     mkdirSync(targetDir, { recursive: true })
     for (const name of RUNTIME_FILES) {
       const source = readFileSync(join(sourceDir, name), 'utf8')
@@ -462,11 +467,11 @@ function prepareRuntime(log) {
   }
 }
 
-/** 追加一行启动日志到 $DSH_HOME/antigravity-subagent.log，写失败不抛。 */
+/** 追加一行启动日志到 $DSH_HOME/multi-subagent.log，写失败不抛。 */
 function createFileLog() {
   let target
   try {
-    target = join(dirname(settingsPath()), 'antigravity-subagent.log')
+    target = hostLogPath()
   } catch {
     return () => {}
   }
@@ -497,13 +502,25 @@ export function apply(ctx, config = {}) {
 
   fileLog('BOOT apply() entered')
 
-  // DSH 官方聊天前端把 antigravity 当普通工具，过程组头显示「已调用工具」。
-  // 每次加载插件时检测一次：已是修改版直接跳过；原版且锚点匹配就原地补上 agy 分组；
+  // 旧版（agy 时代）状态文件单向复制到新命名；所有新读写只用 multi-subagent-*。
+  try {
+    migrateLegacyState({ log })
+  } catch (error) {
+    log.warn(`迁移旧状态文件失败（忽略）：${messageOf(error)}`)
+  }
+  try {
+    cleanupRunDiagnostics({ maxAgeMs: 24 * 60 * 60 * 1000 })
+  } catch {
+    /* 清理残留诊断只是卫生工作 */
+  }
+
+  // DSH 官方聊天前端把外部子代理当普通工具，过程组头显示「已调用工具」。
+  // 每次加载插件时检测一次：已是修改版直接跳过；原版且锚点匹配就原地补上按引擎区分的分组；
   // DSH 结构变了（锚点对不上）则只记日志跳过，等插件更新适配。任何失败都不影响插件本体。
   let uiPatchState = 'unknown'
   let uiPatchRestartRequired = globalThis[UI_PATCH_RESTART_KEY] === true
   try {
-    const uiPatch = ensureAgyCategory({ log })
+    const uiPatch = ensureStepCategory({ log })
     uiPatchState = uiPatch.status
     // 只有本次真的改写了 app.asar 才提示：已打补丁的常规启动不该再让用户重启。
     // 热重载后再次 apply 会看到 already-patched，因此用进程级标记保持提示到真正重启。
@@ -517,7 +534,7 @@ export function apply(ctx, config = {}) {
   }
 
   prepareRuntime(log)
-  // 额度查询失败时把原因写进 antigravity-subagent.log，便于排查宿主环境里 spawn agy 的问题。
+  // 额度查询失败时把原因写进 multi-subagent.log，便于排查宿主环境里 spawn agy 的问题。
   setQuotaLogger((message) => log.warn(message))
   setCliQuotaLogger((message) => log.warn(message))
   setModelLogger((message) => log.warn(message))
@@ -588,10 +605,12 @@ export function apply(ctx, config = {}) {
 
   let disclosureState = 'unknown'
   try {
-    const disclosure = createDisclosure(ctx, { store, log, toolNames: [TOOL_NAME, STATUS_TOOL_NAME, REPLY_TOOL_NAME] })
+    // ext_subagent_reply 不随开关隐藏：关闭开关后仍可能有已启动的后台子代理提问，
+    // 主 agent 必须能回答它，否则子代理会一直等到问答超时。
+    const disclosure = createDisclosure(ctx, { store, log, toolNames: [TOOL_NAME, STATUS_TOOL_NAME] })
     notifyState = (sid) => disclosure.resync(sid)
     disclosureState = 'ok'
-    log.info(`披露层已就绪：${TOOL_NAME} / ${STATUS_TOOL_NAME} / ${REPLY_TOOL_NAME} 按会话开关决定是否进模型上下文`)
+    log.info(`披露层已就绪：${TOOL_NAME} / ${STATUS_TOOL_NAME} 按会话开关决定是否进模型上下文；${REPLY_TOOL_NAME} 始终可用`)
   } catch (error) {
     disclosureState = `failed: ${messageOf(error)}`
     log.warn(`披露层挂载失败（工具将始终可见）：${messageOf(error)}`)

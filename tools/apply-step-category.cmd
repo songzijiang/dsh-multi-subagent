@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 set "TOOLS=%~dp0"
-set "SCRIPT=%TOOLS%patch-agy-category.mjs"
+set "SCRIPT=%TOOLS%patch-step-category.mjs"
 set "ASAR=%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\app.asar"
 set "DSH_EXE=%LOCALAPPDATA%\Programs\DeepSeek Harness\DeepSeek Harness.exe"
 
@@ -20,7 +20,7 @@ if not exist "%ASAR%" (
 )
 
 echo.
-echo 这个脚本会关闭 DSH、把「agy 子代理」步骤分类补丁应用到当前安装，并重新打开 DSH。
+echo 这个脚本会关闭 DSH、把「外部子代理」步骤分类补丁应用到当前安装，并重新打开 DSH。
 echo 建议先在系统托盘退出 DSH（右键托盘图标 → 退出）；若 DSH 仍在运行，脚本会强制结束它。
 echo.
 pause

@@ -1,7 +1,7 @@
 /**
- * agy-category 自测。
- *   node tools/agy-category-selftest.mjs            纯文本逻辑（不需要 DSH 安装包）
- *   node tools/agy-category-selftest.mjs <app.asar> 额外在临时副本上测检测/应用/幂等/回退
+ * step-category 自测。
+ *   node tools/step-category-selftest.mjs            纯文本逻辑 + 合成 asar 回滚（不需要 DSH 安装包）
+ *   node tools/step-category-selftest.mjs <app.asar> 额外在临时副本上测真实 asar 的检测/应用/幂等/回退
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -9,9 +9,9 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   RULES, V1_RULES, LEGACY_RULES, MARKER, ENGINE_MARKER, LEGACY_MARKER, patchedText, restoreLegacyText,
-  restoreGenericText, inspectAgyCategory, applyAgyCategoryInPlace, revertAgyCategoryInPlace, ensureAgyCategory,
-  resolveDshAsar, LEGACY_LABEL_FIXES, hasLegacyEngineLabels, upgradeEngineLabels,
-} from '../lib/agy-category.mjs'
+  restoreGenericText, inspectStepCategory, applyStepCategoryInPlace, revertStepCategoryInPlace, ensureStepCategory,
+  resolveDshAsar, LEGACY_LABEL_FIXES, hasLegacyEngineLabels, upgradeEngineLabels, backupPathOf,
+} from '../lib/step-category.mjs'
 
 // Electron-as-Node 会把 .asar 路径当虚拟目录；测试自己复制/清理副本时直接按真实文件走。
 if (typeof process.noAsar !== 'undefined') process.noAsar = true
@@ -76,13 +76,13 @@ assert.throws(() => patchedText(duplicate), /锚点不匹配/)
 
 // 2b) macOS / Linux 默认跳过自动改写 app.asar，绝不触碰目标文件
 {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-category-platform-'))
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'step-category-platform-'))
   try {
     const fakeAsar = path.join(tmpDir, 'app.asar')
     fs.writeFileSync(fakeAsar, 'original-unmodified-bytes', 'utf8')
     for (const plat of ['darwin', 'linux']) {
       const logs = []
-      const res = ensureAgyCategory({
+      const res = ensureStepCategory({
         asarPath: fakeAsar,
         platform: plat,
         log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
@@ -109,56 +109,140 @@ assert.throws(() => patchedText(duplicate), /锚点不匹配/)
   }
 }
 
-console.log('pure agy-category selftest: ok')
+// 2c) 合成 app.asar：验证 apply / revert / outdated 回滚，以及缺少原始备份时不被污染
+function writeSyntheticAsar(target, bundleText, version = '9.9.9') {
+  const pkg = Buffer.from(JSON.stringify({ name: 'fake-dsh', version }), 'utf8')
+  const bundle = Buffer.from(bundleText, 'utf8')
+  const header = {
+    files: {
+      dsh: {
+        files: {
+          node_modules: {
+            files: {
+              '@deepseek-ai': {
+                files: {
+                  dsh: { files: { 'package.json': { size: pkg.length, offset: '0' } } },
+                  'dsh-client-ui-chat': {
+                    files: { lib: { files: { 'client.js': { size: bundle.length, offset: String(pkg.length) } } } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+  const json = Buffer.from(JSON.stringify(header), 'utf8')
+  const pad = (4 - (json.length % 4)) % 4
+  const payloadSize = 4 + json.length + pad
+  const headerLen = 4 + payloadSize
+  const headerBuf = Buffer.alloc(headerLen)
+  headerBuf.writeUInt32LE(payloadSize, 0)
+  headerBuf.writeUInt32LE(json.length, 4)
+  json.copy(headerBuf, 8)
+  const prefix = Buffer.alloc(8)
+  prefix.writeUInt32LE(4, 0)
+  prefix.writeUInt32LE(headerLen, 4)
+  fs.writeFileSync(target, Buffer.concat([prefix, headerBuf, pkg, bundle]))
+}
+
+{
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'step-category-synthetic-'))
+  try {
+    const originalText = RULES.map((rule) => `x${rule.from}y`).join('\n')
+    const newText = patchedText(originalText)
+    const oldLabelText = LEGACY_LABEL_FIXES.reduce((text, [from, to]) => text.replace(to, from), newText)
+    const step = (label) => console.log(`synthetic asar (${label}): ok`)
+
+    const fresh = path.join(work, 'fresh.asar')
+    writeSyntheticAsar(fresh, originalText)
+    assert.equal(inspectStepCategory(fresh).state, 'compatible')
+    const applied = applyStepCategoryInPlace(fresh, { stageDir: work })
+    assert.equal(applied.status, 'applied')
+    assert.ok(applied.backup && fs.existsSync(applied.backup), '应从 compatible 状态写出原始备份')
+    assert.equal(inspectStepCategory(fresh).state, 'patched')
+    assert.equal(applyStepCategoryInPlace(fresh, { stageDir: work }).status, 'already-patched')
+    assert.equal(revertStepCategoryInPlace(fresh, { stageDir: work }).status, 'reverted')
+    assert.equal(inspectStepCategory(fresh).state, 'compatible')
+    step('apply/idempotent/revert')
+
+    // outdated（旧版按引擎标签）且存在原始备份：必须可以回滚
+    const outdated = path.join(work, 'outdated.asar')
+    writeSyntheticAsar(outdated, oldLabelText)
+    assert.equal(inspectStepCategory(outdated).state, 'outdated')
+    writeSyntheticAsar(backupPathOf(outdated, '9.9.9'), originalText)
+    const revertedOutdated = revertStepCategoryInPlace(outdated, { stageDir: work })
+    assert.equal(revertedOutdated.status, 'reverted')
+    assert.equal(inspectStepCategory(outdated).state, 'compatible')
+    step('outdated revert')
+
+    // outdated 且没有原始备份：可以升级，但不能把已打补丁的 asar 冒充成原始备份
+    const dirty = path.join(work, 'dirty.asar')
+    writeSyntheticAsar(dirty, oldLabelText)
+    const upgradedDirty = applyStepCategoryInPlace(dirty, { stageDir: work })
+    assert.equal(upgradedDirty.status, 'applied')
+    assert.equal(upgradedDirty.upgraded, true)
+    assert.equal(upgradedDirty.backup, undefined)
+    assert.equal(fs.existsSync(backupPathOf(dirty, '9.9.9')), false, '不得污染版本化原始备份')
+    assert.equal(inspectStepCategory(dirty).state, 'patched')
+    assert.throws(() => revertStepCategoryInPlace(dirty, { stageDir: work }), /找不到此版本的原始备份/)
+    step('outdated without backup')
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true })
+  }
+}
+
+console.log('pure step-category selftest: ok')
 
 // 3) 可选：真实 asar 的副本集成测试
 const source = process.argv[2]
 if (!source) process.exit(0)
 assert.ok(fs.existsSync(source), 'asar 不存在: ' + source)
-const work = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-category-test-'))
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'step-category-test-'))
 const copy = path.join(work, 'app.asar')
 try {
   fs.copyFileSync(source, copy)
-  const initial = inspectAgyCategory(copy)
+  const initial = inspectStepCategory(copy)
   assert.ok(['compatible', 'patched', 'outdated', 'legacy'].includes(initial.state), 'unexpected state: ' + initial.state)
   if (initial.state === 'outdated') {
-    const upgraded = applyAgyCategoryInPlace(copy, { stageDir: work })
+    const upgraded = applyStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(upgraded.status, 'applied')
     assert.equal(upgraded.upgraded, true)
-    assert.equal(inspectAgyCategory(copy).state, 'patched')
-    const again = applyAgyCategoryInPlace(copy, { stageDir: work })
+    assert.equal(inspectStepCategory(copy).state, 'patched')
+    const again = applyStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(again.status, 'already-patched')
     console.log('asar copy integration (outdated generic → engine-aware): ok')
   } else if (initial.state === 'legacy') {
-    const migrated = applyAgyCategoryInPlace(copy, { stageDir: work })
+    const migrated = applyStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(migrated.status, 'applied')
     assert.equal(migrated.migrated, true)
-    assert.equal(inspectAgyCategory(copy).state, 'patched')
-    const again = applyAgyCategoryInPlace(copy, { stageDir: work })
+    assert.equal(inspectStepCategory(copy).state, 'patched')
+    const again = applyStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(again.status, 'already-patched')
     console.log('asar copy integration (legacy → generic): ok')
   } else if (initial.state === 'compatible') {
-    const first = applyAgyCategoryInPlace(copy, { stageDir: work })
+    const first = applyStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(first.status, 'applied')
-    assert.equal(inspectAgyCategory(copy).state, 'patched')
-    const second = applyAgyCategoryInPlace(copy, { stageDir: work })
+    assert.equal(inspectStepCategory(copy).state, 'patched')
+    const second = applyStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(second.status, 'already-patched')
-    assert.ok(fs.existsSync(path.join(work, `app.asar.bak-before-agy-${initial.version}`)) || fs.existsSync(first.backup), 'backup missing')
-    const rev = revertAgyCategoryInPlace(copy, { stageDir: work })
+    assert.ok(fs.existsSync(path.join(work, `app.asar.bak-before-subagent-${initial.version}`)) || fs.existsSync(first.backup), 'backup missing')
+    const rev = revertStepCategoryInPlace(copy, { stageDir: work })
     assert.equal(rev.status, 'reverted')
-    assert.equal(inspectAgyCategory(copy).state, 'compatible')
+    assert.equal(inspectStepCategory(copy).state, 'compatible')
 
-    // ensureAgyCategory 是插件加载时调用的入口：第一次 applied，第二次 already-patched，再次 revert 复原
+    // ensureStepCategory 是插件加载时调用的入口：第一次 applied，第二次 already-patched，再次 revert 复原
     const logs = []
     const log = { info: m => logs.push('info ' + m), warn: m => logs.push('warn ' + m) }
-    const ensured = ensureAgyCategory({ asarPath: copy, stageDir: work, log })
+    const ensured = ensureStepCategory({ asarPath: copy, stageDir: work, log })
     assert.equal(ensured.status, 'applied')
-    const skipped = ensureAgyCategory({ asarPath: copy, stageDir: work, log })
+    const skipped = ensureStepCategory({ asarPath: copy, stageDir: work, log })
     assert.equal(skipped.status, 'already-patched')
     assert.ok(logs.some(m => m.startsWith('info ') && m.includes('已自动应用')))
     assert.ok(logs.some(m => m.includes('需要完全重启 DSH 才生效')))
     assert.ok(logs.some(m => m.startsWith('info ') && m.includes('已是修改版')))
-    assert.equal(revertAgyCategoryInPlace(copy, { stageDir: work }).status, 'reverted')
+    assert.equal(revertStepCategoryInPlace(copy, { stageDir: work }).status, 'reverted')
     console.log('asar copy integration (apply/idempotent/revert/ensure): ok')
   } else {
     console.log('asar copy is already patched; skipped apply/revert integration')

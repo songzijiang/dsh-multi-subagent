@@ -40,7 +40,7 @@ async function check(name, body) {
 function makeEnv(tag) {
   const base = join(rootTmp, tag)
   const home = join(base, 'home')
-  const runtimeDir = join(home, 'antigravity-runtime')
+  const runtimeDir = join(home, 'multi-subagent-runtime')
   const binDir = join(base, 'bin')
   mkdirSync(runtimeDir, { recursive: true })
   mkdirSync(binDir, { recursive: true })
@@ -56,7 +56,7 @@ function makeEnv(tag) {
   return {
     base,
     home,
-    statePath: join(home, 'antigravity-preflight.json'),
+    statePath: join(home, 'multi-subagent-preflight.json'),
     runtimeDir,
     agyPath,
     codexPath,
@@ -534,7 +534,7 @@ await check('delegate 集成：阻断 handoff 不起 ACP 且不落盘；成功�
   assert.equal(startedBlock, 0)
   assert.equal(existsSync(envBlock.statePath), false, '阻断时不落盘状态文件')
   assert.match(blockedRes.summary, /插件运行时/)
-  assert.match(blockedRes.summary, /修复建议/)
+  assert.match(blockedRes.summary, /建议：/)
 
   // 场景 B：antigravity 红点复用 preflight.quota 拦下（且 WARN 不落盘）
   const envRed = makeEnv('delegate-red')
