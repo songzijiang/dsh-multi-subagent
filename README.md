@@ -126,7 +126,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 ## 调用倾向提示词
 
-面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 自定义」。四档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`），不会把 agy 规则写死到其他引擎。自定义档按原文注入；同一会话切引擎、改倾向会带「【规则更新】」重新注入，改模型/权限/刷新模型列表不重注。面板预览与注入正文来自同一份后端渲染结果（`GET /state` 的 `promptPresetsByEngine`）。
+面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 全部 / 自定义」。五档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`，全部档还提到 `ext_subagent_reply`），不会把 agy 规则写死到其他引擎。「全部」档除消息传递与后勤外把所有任务交给子代理，主模型只负责转达请求、补齐上下文与子代理需要的工具和信息。自定义档按原文注入；同一会话切引擎、改倾向会带「【规则更新】」重新注入，改模型/权限/刷新模型列表不重注。面板预览与注入正文来自同一份后端渲染结果（`GET /state` 的 `promptPresetsByEngine`）。
 
 ## 首次使用与自动自检
 

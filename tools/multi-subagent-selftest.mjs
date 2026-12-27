@@ -81,7 +81,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.6.1')
+  assert.equal(pkg.version, '0.6.2')
   assert.equal(pkg.engines?.dsh, '^0.4.0-rc.1')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes("clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: pluginVersion() }"))
@@ -115,7 +115,7 @@ check('工具名改为通用名且描述不再诱导 agy', () => {
 })
 
 check('预设提示词按引擎渲染且保留工具名', () => {
-  for (const preset of ['passive', 'cautious', 'balanced', 'proactive']) {
+  for (const preset of ['passive', 'cautious', 'balanced', 'proactive', 'all']) {
     for (const [engine, title] of [['antigravity', 'Antigravity'], ['codex', 'Codex'], ['claude', 'Claude Code']]) {
       const text = hintTextFor({ engine, promptPreset: preset })
       assert.ok(text.includes(title), `${preset}/${engine} 缺少引擎名 ${title}`)
@@ -132,10 +132,18 @@ check('预设提示词按引擎渲染且保留工具名', () => {
     assert.notEqual(claude, codex)
   }
   const codexInfo = promptPresetInfo('codex')
-  assert.equal(codexInfo.length, 5)
+  assert.equal(codexInfo.length, 6)
   assert.ok(codexInfo.find((item) => item.id === 'balanced').description.includes('Codex'))
   assert.ok(PROMPT_PRESETS.find((item) => item.id === 'balanced').text.includes('Antigravity'))
   assert.equal(hintTextFor({ engine: 'codex', promptPreset: 'custom', customPrompt: '原始自定义规则' }), '原始自定义规则')
+  const all = hintTextFor({ engine: 'codex', promptPreset: 'all' })
+  assert.ok(all.includes('全部委派'), 'all 档缺少策略名')
+  assert.ok(all.includes('ext_subagent_reply'), 'all 档缺少 ext_subagent_reply')
+  assert.ok(all.includes('Codex'), 'all 档缺少引擎名')
+  assert.ok(!all.includes('Antigravity'), 'all/codex 仍有旧引擎名')
+  assert.ok(all.includes('消息传递'), 'all 档缺少主代理仅传递消息的职责限定')
+  assert.ok(client.includes("SLIDER_PRESET_IDS = ['passive', 'cautious', 'balanced', 'proactive', 'all']"), '前端滑块未包含 all 档')
+  assert.ok(!client.includes('/ 3) * 100'), '前端滑块进度不应写死 / 3')
 })
 
 check('前端按引擎切换图标并使用新 API/模块 ID', () => {
