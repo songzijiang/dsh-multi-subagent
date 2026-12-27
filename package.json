@@ -1,6 +1,6 @@
 {
   "name": "dsh-multi-subagent",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "把本机 Antigravity / Codex / Claude Code CLI 接成 DSH 的多引擎子代理：图标随引擎切换，输入框面板控制开关、权限、模型与调用倾向，支持同会话续接",
   "keywords": [
     "dsh",
@@ -44,7 +44,7 @@
     }
   },
   "dependencies": {
-    "@deepseek-ai/dsh-subagent-acp": ">=0.3.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/dsh-subagent-acp": ">=0.4.0-rc.1 <0.5.0-0"
   },
   "files": [
     "index.js",
@@ -88,7 +88,7 @@
   ],
   "engines": {
     "node": ">=20",
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.4.0-rc.1"
   },
   "license": "MIT",
   "repository": {

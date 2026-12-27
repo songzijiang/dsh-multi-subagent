@@ -2,7 +2,7 @@
 
 把本机 **Antigravity CLI（agy）/ OpenAI Codex CLI / Claude Code CLI** 接成 DSH 的外部子代理。输入框工具行左侧的图标随当前引擎切换；面板可设开关、引擎、权限、模型与思考强度、调用倾向。三个引擎共用 `ext_subagent`、`ext_subagent_status` 与 `ext_subagent_reply` 三个工具。
 
-要求 Node.js 20+、DSH `^0.3.0-rc.4`，随包安装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 Windows、macOS、Linux。
+要求 Node.js 20+、DSH `^0.4.0-rc.1`，随包安装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 Windows、macOS、Linux。
 
 ## 平台支持
 
