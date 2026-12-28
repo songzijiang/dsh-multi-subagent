@@ -577,7 +577,7 @@ check('Codex 原生二进制优先于 codex.js，子进程环境按入口设置'
     writeFileSync(js, '// fake launcher\n')
     delete process.env.ANTIGRAVITY_CODEX
     process.env.PATH = dir
-    let resolved = resolveCodexCommand()
+    let resolved = resolveCodexCommand({ home: dir })
     assert.ok(resolved !== null)
     assert.equal(resolved.command, process.execPath)
     assert.deepEqual(resolved.args, [js])
@@ -588,7 +588,7 @@ check('Codex 原生二进制优先于 codex.js，子进程环境按入口设置'
     writeFileSync(binary, '')
     if (process.platform !== 'win32') chmodSync(binary, 0o755)
     writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: target.packageName, version: '0.0.0' }))
-    resolved = resolveCodexCommand()
+    resolved = resolveCodexCommand({ home: dir })
     assert.ok(resolved !== null)
     // macOS 的 /var 是指向 /private/var 的符号链接：Node 的 require.resolve 会给出 realpath，
     // 所以按真实路径比较，不能要求字符串与 mkdtemp 返回的 /var/... 完全一致。
@@ -994,6 +994,25 @@ check('跨平台 CLI 解析：macOS / Linux 的 Codex（symlink → codex.js →
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+check('Codex 解析：npm 全局包装缺平台包时，回退到 ~/.codex/packages 里可用的 daemon 二进制', () => {
+  const js = 'C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'
+  const daemon = 'C:\\Users\\u\\.codex\\packages\\app-server-daemon\\releases\\0.180.0-x86_64-pc-windows-msvc\\bin\\codex.exe'
+  const releasesDir = 'C:\\Users\\u\\.codex\\packages\\app-server-daemon\\releases'
+  const resolved = resolveCodexCommand({
+    platform: 'win32',
+    arch: 'x64',
+    home: 'C:\\Users\\u',
+    env: { PATH: 'C:\\npm' },
+    separator: ';',
+    execPath: 'C:\\node\\node.exe',
+    fileExists: (candidate) => candidate.toLowerCase() === js.toLowerCase(),
+    isExecutable: (candidate) => candidate.toLowerCase() === daemon.toLowerCase(),
+    realpath: (candidate) => candidate,
+    readdirSync: (dir) => (dir.toLowerCase() === releasesDir.toLowerCase() ? ['0.180.0-x86_64-pc-windows-msvc'] : []),
+  })
+  assert.deepEqual(resolved, { command: daemon, args: [], display: daemon })
 })
 
 check('cordis.patch.yml 改用宿主运行时启动 shim 且剥离原生 CLI 的 ELECTRON_RUN_AS_NODE', () => {

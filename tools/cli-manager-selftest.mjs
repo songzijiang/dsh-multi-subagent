@@ -3,10 +3,11 @@
  * 跑法：node tools/cli-manager-selftest.mjs
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 
 import {
@@ -257,7 +258,7 @@ await checkAsync('未安装 / 安装损坏 / 无法查询最新版本的状态�
     assert.equal(byId.claude.latest, null)
     assert.equal(byId.claude.upgradeAvailable, null)
     assert.equal(byId.claude.action, null)
-    assert.equal(byId.claude.latestError, '查询最新版本失败')
+    assert.ok(byId.claude.latestError.startsWith('查询最新版本失败'))
     assert.equal(execCalls.length, 2, '未找到入口的引擎不跑 --version')
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -318,14 +319,21 @@ await checkAsync('安装任务：npm 命令白名单、单任务并发限制、�
     assert.equal(execCalls.at(-1).command, 'fake-node')
     assert.deepEqual(execCalls.at(-1).args, ['npm-cli.js', 'install', '-g', '@openai/codex@latest'])
 
-    const busy = manager.startJob('claude', 'upgrade')
-    assert.equal(busy.ok, false)
-    assert.equal(busy.error, 'busy')
+    // 别的引擎在跑时，新任务排队等它结束，不再直接拒绝（Codex 重装不会被正在升级的 Claude 卡死）。
+    const queued = manager.startJob('claude', 'upgrade')
+    assert.equal(queued.ok, true)
+    assert.equal(queued.queued, true)
+    assert.equal(queued.job.engine, 'codex')
+    const mid = await manager.status()
+    assert.deepEqual(mid.queue, [{ engine: 'claude', action: 'upgrade' }])
+    // 同一引擎已有运行中或排队中任务时仍返回 busy。
+    assert.equal(manager.startJob('codex', 'install').error, 'busy')
+    assert.equal(manager.startJob('claude', 'upgrade').error, 'busy')
     assert.equal(manager.startJob('codex', 'remove').error, 'invalid-request')
     assert.equal(manager.startJob('nope', 'install').error, 'invalid-request')
 
     pendingInstall()
-    await waitFor(() => manager.job().state === 'done')
+    await waitFor(() => manager.job().state === 'done' && manager.job().engine === 'claude')
     const after = await manager.status()
     const codex = after.engines.find((item) => item.id === 'codex')
     assert.equal(codex.status, 'installed')
@@ -412,20 +420,22 @@ await checkAsync('官方安装脚本命令按平台固定构造', async () => {
       ['win32', 'install.ps1'],
       ['linux', 'install.sh'],
     ]) {
-      const execCalls = []
-      const fetchCalls = []
-      const manager = createCliManager({
-        platform,
-        stateFile: join(dir, `${platform}.json`),
-        log: noopLog,
-        detectProxy: () => null,
-        now: () => new Date(2026, 11, 28, 13, 0, 0).getTime(),
-        resolveEntry: () => null,
-        resolveNpm: () => null,
-        execFile: makeExec({ calls: execCalls, outputs: {} }),
-        fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
-      })
       for (const engine of ['antigravity', 'claude']) {
+        const execCalls = []
+        const fetchCalls = []
+        const manager = createCliManager({
+          platform,
+          // 不支持的架构会走官方安装脚本兜底（Claude 支持的自定义下载路径另有用例）。
+          arch: engine === 'claude' ? 'ia32' : 'x64',
+          stateFile: join(dir, `${platform}-${engine}.json`),
+          log: noopLog,
+          detectProxy: () => null,
+          now: () => new Date(2026, 11, 28, 13, 0, 0).getTime(),
+          resolveEntry: () => null,
+          resolveNpm: () => null,
+          execFile: makeExec({ calls: execCalls, outputs: {} }),
+          fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+        })
         const started = manager.startJob(engine, 'install')
         assert.equal(started.ok, true)
         await waitFor(() => manager.job().state === 'done')
@@ -488,7 +498,9 @@ await checkAsync('系统代理开启：版本查询走代理，安装/升级子�
       hits.filter((entry) => entry.startsWith('CONNECT ')).length >= 3,
       `三个引擎的版本查询都应经代理，实际：${hits.join(' | ')}`,
     )
-    assert.ok(status.engines.every((item) => item.latest === null && item.latestError === '查询最新版本失败'))
+    assert.ok(
+      status.engines.every((item) => item.latest === null && item.latestError.startsWith('查询最新版本失败')),
+    )
 
     const install = manager.startJob('antigravity', 'install')
     assert.equal(install.ok, true)
@@ -753,6 +765,376 @@ await checkAsync('Antigravity 升级：拒绝官方清单以外的下载地址',
     assert.ok(manager.job().error.includes('不受信任'))
     assert.equal(readFileSync(agyPath, 'utf8'), 'OLD-AGY-1.5.29')
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('Antigravity 版本查询：CHANGELOG 失败回退更新端点，失败结果不占当天缓存', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const fetchCalls = []
+  let failClaude = true
+  const fetchImpl = async (url) => {
+    fetchCalls.push(url)
+    if (url === AGY_CHANGELOG_URL) throw new Error('raw.githubusercontent unreachable')
+    if (url === AGY_UPDATER_URL) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => 'Antigravity CLI auto updater is running! Stable Version: 1.6.5. Rolled out to 100%',
+      }
+    }
+    if (url === NPM_LATEST_URLS.codex) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: '0.180.0' }) }
+    }
+    if (url === NPM_LATEST_URLS.claude) {
+      if (failClaude) throw new Error('offline')
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: '2.1.358' }) }
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+  try {
+    const manager = createCliManager({
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      detectProxy: () => null,
+      now: () => new Date(2026, 11, 28, 19, 0, 0).getTime(),
+      resolveEntry: entriesOf({ antigravity: 'fake-agy', codex: 'fake-codex', claude: 'fake-claude' }),
+      resolveNpm: () => null,
+      execFile: makeExec({
+        calls: [],
+        outputs: { 'fake-agy': '1.6.4', 'fake-codex': 'codex-cli 0.180.0', 'fake-claude': '2.1.318 (Claude Code)' },
+      }),
+      fetch: fetchImpl,
+    })
+    const first = await manager.status()
+    const agy = first.engines.find((item) => item.id === 'antigravity')
+    assert.equal(agy.latest, '1.6.5', 'CHANGELOG 取不到时应回退到官方更新端点')
+    assert.equal(agy.latestError, null)
+    const claude = first.engines.find((item) => item.id === 'claude')
+    assert.equal(claude.latest, null)
+    assert.ok(claude.latestError.startsWith('查询最新版本失败：offline'))
+    assert.ok(fetchCalls.includes(AGY_UPDATER_URL), '应实际请求更新端点')
+
+    const callsAfterFirst = fetchCalls.length
+    failClaude = false
+    const second = await manager.status()
+    assert.ok(fetchCalls.length > callsAfterFirst, '上次版本查询失败后再次打开应重试')
+    const claudeAgain = second.engines.find((item) => item.id === 'claude')
+    assert.equal(claudeAgain.latest, '2.1.358')
+    assert.equal(claudeAgain.latestError, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('版本查询卡死时按 fetchTimeoutMs 返回失败，不无限挂起', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const started = Date.now()
+  const manager = createCliManager({
+    stateFile: join(dir, 'check.json'),
+    log: noopLog,
+    detectProxy: () => null,
+    fetchTimeoutMs: 30,
+    resolveEntry: entriesOf({ antigravity: 'fake-agy', codex: 'fake-codex', claude: 'fake-claude' }),
+    resolveNpm: () => null,
+    execFile: makeExec({
+      calls: [],
+      outputs: { 'fake-agy': '1.6.4', 'fake-codex': 'codex-cli 0.180.0', 'fake-claude': '2.1.318 (Claude Code)' },
+    }),
+    fetch: () => new Promise(() => {}),
+  })
+  try {
+    const result = await manager.status({ force: true })
+    assert.ok(Date.now() - started < 5000, '不应被卡死的 fetch 无限拖住')
+    for (const item of result.engines) {
+      assert.equal(item.latest, null)
+      assert.ok(item.latestError.includes('timeout'), item.latestError)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('Claude Code 升级：npm 平台包流式下载带百分比、校验并原子替换', async () => {
+  const { createHash } = await import('node:crypto')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const root = join(dir, 'node_modules', '@anthropic-ai', 'claude-code')
+  mkdirSync(join(root, 'bin'), { recursive: true })
+  const claudeExe = join(root, 'bin', 'claude.exe')
+  writeFileSync(claudeExe, 'OLD-CLAUDE-2.1.318')
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', version: '2.1.318' }))
+  const platformName = '@anthropic-ai/claude-code-win32-x64'
+  const tarballUrl =
+    'https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/claude-code-win32-x64-2.1.358.tgz'
+  const wrapperTarballUrl = 'https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.358.tgz'
+  const platformTgzBody = 'FAKE-PLATFORM-TGZ'
+  const integrity = `sha512-${createHash('sha512').update(platformTgzBody).digest('base64')}`
+  let releaseDownload = null
+  const downloadGate = new Promise((resolve) => {
+    releaseDownload = resolve
+  })
+  const downloads = []
+  const execFile = (command, args, _options, callback) => {
+    if (args[args.length - 1] === '--version') {
+      let content = ''
+      try {
+        content = readFileSync(String(command), 'utf8')
+      } catch {
+        /* ignore */
+      }
+      if (content.includes('NEW-CLAUDE-2.1.358')) callback(null, '2.1.358 (Claude Code)\n', '')
+      else if (content.includes('OLD-CLAUDE-2.1.318')) callback(null, '2.1.318 (Claude Code)\n', '')
+      else callback(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), '', '')
+      return undefined
+    }
+    if (command === 'tar') {
+      const dest = args[args.indexOf('-C') + 1]
+      const pattern = args[args.length - 1]
+      mkdirSync(join(dest, 'package'), { recursive: true })
+      if (pattern === 'package/claude.exe') {
+        writeFileSync(join(dest, 'package', 'claude.exe'), 'NEW-CLAUDE-2.1.358')
+      } else if (pattern === 'package/package.json') {
+        writeFileSync(
+          join(dest, 'package', 'package.json'),
+          JSON.stringify({ name: '@anthropic-ai/claude-code', version: '2.1.358' }),
+        )
+      }
+      callback(null, '', '')
+      return undefined
+    }
+    callback(null, '', '')
+    return undefined
+  }
+  const fetchImpl = async (url) => {
+    if (url === NPM_LATEST_URLS.claude) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ version: '2.1.358', dist: { tarball: wrapperTarballUrl } }),
+      }
+    }
+    if (url === `https://registry.npmjs.org/${encodeURIComponent(platformName)}/2.1.358`) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            version: '2.1.358',
+            dist: { tarball: tarballUrl, integrity, shasum: '0'.repeat(40) },
+          }),
+      }
+    }
+    if (url === NPM_LATEST_URLS.codex) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: '0.180.0' }) }
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+  try {
+    const manager = createCliManager({
+      platform: 'win32',
+      arch: 'x64',
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      detectProxy: () => ({ http: 'http://127.0.0.1:10808', https: 'http://127.0.0.1:10808', noProxy: [] }),
+      resolveEntry: (engine) => (engine === 'claude' ? { command: claudeExe, args: [] } : null),
+      resolveNpm: () => null,
+      execFile,
+      downloadFile: async (url, destPath, meta) => {
+        downloads.push({ url, destPath, proxy: meta?.proxy?.https })
+        if (url === tarballUrl) {
+          meta.onProgress?.({ downloadedBytes: 5, totalBytes: 10 })
+          await downloadGate
+          writeFileSync(destPath, platformTgzBody)
+          meta.onProgress?.({ downloadedBytes: platformTgzBody.length, totalBytes: platformTgzBody.length })
+          return { downloadedBytes: platformTgzBody.length, totalBytes: platformTgzBody.length }
+        }
+        if (url === wrapperTarballUrl) {
+          writeFileSync(destPath, 'FAKE-WRAPPER-TGZ')
+          return { downloadedBytes: 15, totalBytes: 15 }
+        }
+        throw new Error(`unexpected download ${url}`)
+      },
+      fetch: async () => {
+        throw new Error('系统代理开启时不应直连 fetch')
+      },
+      proxyFetchText: async (url) => (await fetchImpl(url)).text(),
+    })
+    const started = manager.startJob('claude', 'upgrade')
+    assert.equal(started.ok, true)
+    await waitFor(() => manager.job().downloadedBytes === 5, 2000)
+    assert.equal(manager.job().engine, 'claude')
+    assert.equal(manager.job().phase, 'download')
+    assert.equal(manager.job().totalBytes, 10)
+    assert.equal(manager.job().percent, 50)
+    assert.ok(manager.job().detail.includes('下载 2.1.358'))
+    assert.equal(downloads[0].url, tarballUrl)
+    assert.equal(downloads[0].proxy, 'http://127.0.0.1:10808')
+    releaseDownload()
+    await waitFor(() => manager.job().state === 'done', 3000)
+    assert.equal(manager.job().percent, 100)
+    assert.equal(readFileSync(claudeExe, 'utf8'), 'NEW-CLAUDE-2.1.358')
+    assert.equal(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version, '2.1.358')
+    assert.equal(existsSync(`${claudeExe}.bak`), false, '成功后备份应删除')
+    assert.ok(
+      !readdirSync(join(root, 'bin')).some((name) => name.startsWith('.dsh-claude-update-')),
+      '临时下载目录应清理',
+    )
+    const cached = JSON.parse(readFileSync(join(dir, 'check.json'), 'utf8'))
+    assert.equal(cached.engines.find((item) => item.id === 'claude').version, '2.1.358')
+  } finally {
+    releaseDownload()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function claudePlatformStub({
+  version = '2.1.358',
+  tgzBody = 'FAKE-PLATFORM-TGZ',
+  newContent = 'NEW-CLAUDE-2.1.358',
+  oldContent = 'OLD-CLAUDE-2.1.318',
+} = {}) {
+  const platformName = '@anthropic-ai/claude-code-win32-x64'
+  const tarballUrl = `https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/claude-code-win32-x64-${version}.tgz`
+  const integrity = `sha512-${createHash('sha512').update(tgzBody).digest('base64')}`
+  let releaseDownload = null
+  const downloadGate = new Promise((resolve) => {
+    releaseDownload = resolve
+  })
+  const fetchStub = async (url) => {
+    if (url === NPM_LATEST_URLS.claude) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            version,
+            dist: { tarball: `https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-${version}.tgz` },
+          }),
+      }
+    }
+    if (url === `https://registry.npmjs.org/${encodeURIComponent(platformName)}/${version}`) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ version, dist: { tarball: tarballUrl, integrity, shasum: '0'.repeat(40) } }),
+      }
+    }
+    if (url === NPM_LATEST_URLS.codex) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: '0.180.0' }) }
+    }
+    if (url === AGY_CHANGELOG_URL) {
+      return { ok: true, status: 200, text: async () => '# Changelog\n\n## 1.6.4\n- note\n' }
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+  const downloadFile = async (url, destPath, meta) => {
+    if (url !== tarballUrl) throw new Error(`unexpected download ${url}`)
+    meta.onProgress?.({ downloadedBytes: 5, totalBytes: 10 })
+    await downloadGate
+    writeFileSync(destPath, tgzBody)
+    meta.onProgress?.({ downloadedBytes: tgzBody.length, totalBytes: tgzBody.length })
+    return { downloadedBytes: tgzBody.length, totalBytes: tgzBody.length }
+  }
+  const execFile = (command, args, _options, callback) => {
+    if (args[args.length - 1] === '--version') {
+      let content = ''
+      try {
+        content = readFileSync(String(command), 'utf8')
+      } catch {
+        /* ignore */
+      }
+      if (content.includes(newContent)) callback(null, `${version} (Claude Code)\n`, '')
+      else if (content.includes(oldContent)) callback(null, '2.1.318 (Claude Code)\n', '')
+      else callback(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), '', '')
+      return undefined
+    }
+    if (command === 'tar') {
+      const dest = args[args.indexOf('-C') + 1]
+      mkdirSync(join(dest, 'package'), { recursive: true })
+      writeFileSync(join(dest, 'package', 'claude.exe'), newContent)
+      callback(null, '', '')
+      return undefined
+    }
+    callback(null, '', '')
+    return undefined
+  }
+  return { fetch: fetchStub, downloadFile, execFile, releaseDownload, tarballUrl }
+}
+
+await checkAsync('Claude Code 全新安装：流式下载带百分比并装到 ~/.local/bin', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const home = join(dir, 'home')
+  const target = join(home, '.local', 'bin', 'claude.exe')
+  const stub = claudePlatformStub({ tgzBody: 'FAKE-PLATFORM-TGZ-FRESH' })
+  try {
+    const manager = createCliManager({
+      platform: 'win32',
+      arch: 'x64',
+      home,
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      detectProxy: () => null,
+      resolveEntry: () => null,
+      resolveNpm: () => null,
+      execFile: stub.execFile,
+      downloadFile: stub.downloadFile,
+      fetch: stub.fetch,
+    })
+    const started = manager.startJob('claude', 'install')
+    assert.equal(started.ok, true)
+    assert.equal(started.job.action, 'install')
+    await waitFor(() => manager.job().downloadedBytes === 5, 2000)
+    assert.equal(manager.job().percent, 50)
+    assert.equal(manager.job().phase, 'download')
+    assert.ok(manager.job().detail.includes('下载 2.1.358'))
+    stub.releaseDownload()
+    await waitFor(() => manager.job().state === 'done', 3000)
+    assert.equal(manager.job().percent, 100)
+    assert.equal(readFileSync(target, 'utf8'), 'NEW-CLAUDE-2.1.358')
+    assert.equal(existsSync(`${target}.bak`), false, '全新安装不应留下备份')
+    assert.ok(
+      !readdirSync(join(home, '.local', 'bin')).some((name) => name.startsWith('.dsh-claude-update-')),
+      '临时下载目录应清理',
+    )
+  } finally {
+    stub.releaseDownload()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('Claude Code 原生安装升级：原地替换 ~/.local/bin 可执行文件', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const home = join(dir, 'home')
+  const target = join(home, '.local', 'bin', 'claude.exe')
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, 'OLD-CLAUDE-2.1.318')
+  const stub = claudePlatformStub({ tgzBody: 'FAKE-PLATFORM-TGZ-NATIVE' })
+  try {
+    const manager = createCliManager({
+      platform: 'win32',
+      arch: 'x64',
+      home,
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      detectProxy: () => null,
+      resolveEntry: (engine) => (engine === 'claude' ? { command: target, args: [] } : null),
+      resolveNpm: () => null,
+      execFile: stub.execFile,
+      downloadFile: stub.downloadFile,
+      fetch: stub.fetch,
+    })
+    const started = manager.startJob('claude', 'upgrade')
+    assert.equal(started.ok, true)
+    await waitFor(() => manager.job().downloadedBytes === 5, 2000)
+    assert.equal(manager.job().percent, 50)
+    stub.releaseDownload()
+    await waitFor(() => manager.job().state === 'done', 3000)
+    assert.equal(manager.job().percent, 100)
+    assert.equal(readFileSync(target, 'utf8'), 'NEW-CLAUDE-2.1.358')
+    assert.equal(existsSync(`${target}.bak`), false, '成功后备份应删除')
+    assert.equal(existsSync(join(dir, 'node_modules')), false, '原生安装不应创建 node_modules')
+  } finally {
+    stub.releaseDownload()
     rmSync(dir, { recursive: true, force: true })
   }
 })
