@@ -612,6 +612,8 @@ await check('delegate 集成：阻断 handoff 不起 ACP 且不落盘；成功�
   )
   assert.equal(syncFirst.ok, true)
   assert.equal(syncFirst.kind, 'activation')
+  assert.equal(Object.hasOwn(syncFirst, 'stats'), false, '无实时日志时不得把 stats: undefined 放进返回值')
+  assert.deepEqual(JSON.parse(JSON.stringify(syncFirst)), syncFirst, '工具返回值必须是无损 JSON')
   assert.equal(syncFirst.preflight, undefined, '成功后不再附带结构化检查清单')
   assert.equal(syncFirst.checks, undefined)
   assert.match(syncFirst.summary, /\[首次环境自检\]/)
@@ -666,6 +668,31 @@ await check('delegate 集成：阻断 handoff 不起 ACP 且不落盘；成功�
   assert.match(asyncFirst.summary, /^\[首次环境自检\] Codex 环境正常，可正常使用。\n/)
   assert.match(asyncFirst.summary, /在后台执行/)
   clearSessionOverride()
+
+  // 场景 E：返回边界把意外混入的 undefined 归一化掉（如激活对象缺 name），不能整单判失败
+  const toolsSanitize = createSubagentTools({
+    getSubagents: () => ({
+      getProvider: () => ({ name: 'antigravity-codex' }),
+      startActivation: async () => ({
+        childId: 'child-noname',
+        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '无名字也成功' }] }),
+        dispose: async () => {},
+      }),
+    }),
+    store: { forSession: () => stateCodex, addUsage() {} },
+    runs: makeFakeRuns(),
+    log: {},
+    refreshQuota: false,
+    preflight: false,
+  })
+  const sanitized = await toolsSanitize.tool.execute(
+    { title: '边界归一化', prompt: '跑一次' },
+    { agent: fakeAgent('sid-sanitize'), callId: 'c-sanitize', signal: new AbortController().signal },
+  )
+  assert.equal(sanitized.ok, true)
+  assert.equal(sanitized.kind, 'activation')
+  assert.equal(Object.hasOwn(sanitized, 'name'), false)
+  assert.deepEqual(JSON.parse(JSON.stringify(sanitized)), sanitized, '归一化后的返回值必须是无损 JSON')
 })
 
 try {
