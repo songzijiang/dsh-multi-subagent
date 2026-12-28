@@ -135,6 +135,7 @@ await checkAsync('每日首次查询才真正检查，当天复用缓存、跨�
     stateFile,
     now: () => clock,
     log: noopLog,
+    detectProxy: () => null,
     resolveEntry: entries,
     resolveNpm: () => null,
     execFile: makeExec({
@@ -215,6 +216,7 @@ await checkAsync('未安装 / 安装损坏 / 无法查询最新版本的状态�
     const manager = createCliManager({
       stateFile: join(dir, 'check.json'),
       log: noopLog,
+      detectProxy: () => null,
       now: () => new Date(2026, 11, 28, 10, 0, 0).getTime(),
       resolveEntry: entriesOf({ codex: 'fake-codex', claude: 'fake-claude' }),
       resolveNpm: () => null,
@@ -271,6 +273,7 @@ await checkAsync('安装任务：npm 命令白名单、单任务并发限制、�
     const manager = createCliManager({
       stateFile,
       log: noopLog,
+      detectProxy: () => null,
       now: () => new Date(2026, 11, 28, 11, 0, 0).getTime(),
       resolveEntry: (engine) => {
         if (engine === 'codex') return installed ? { command: 'fake-codex', args: [] } : null
@@ -341,6 +344,7 @@ await checkAsync('升级失败保留错误信息与脱敏输出', async () => {
     const manager = createCliManager({
       stateFile: join(dir, 'check.json'),
       log: noopLog,
+      detectProxy: () => null,
       now: () => new Date(2026, 11, 28, 12, 0, 0).getTime(),
       resolveEntry: entriesOf({ antigravity: 'fake-agy' }),
       resolveNpm: () => null,
@@ -383,6 +387,7 @@ await checkAsync('缺少 npm 时拒绝启动 Codex 安装并给出原因', async
     const manager = createCliManager({
       stateFile: join(dir, 'check.json'),
       log: noopLog,
+      detectProxy: () => null,
       resolveEntry: () => null,
       resolveNpm: () => null,
       execFile: makeExec({ calls: execCalls, outputs: {} }),
@@ -411,6 +416,7 @@ await checkAsync('官方安装脚本命令按平台固定构造', async () => {
         platform,
         stateFile: join(dir, `${platform}.json`),
         log: noopLog,
+        detectProxy: () => null,
         now: () => new Date(2026, 11, 28, 13, 0, 0).getTime(),
         resolveEntry: () => null,
         resolveNpm: () => null,
@@ -428,6 +434,82 @@ await checkAsync('官方安装脚本命令按平台固定构造', async () => {
       }
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('系统代理开启：版本查询走代理，安装/升级子进程注入代理环境', async () => {
+  const { createServer } = await import('node:http')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const hits = []
+  const proxy = createServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`)
+    res.statusCode = 502
+    res.end('proxy refused')
+  })
+  proxy.on('connect', (req, socket) => {
+    hits.push(`CONNECT ${req.url}`)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+  })
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const execCalls = []
+  const fetchCalls = []
+  try {
+    const manager = createCliManager({
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 14, 0, 0).getTime(),
+      detectProxy: () => ({ http: proxyUrl, https: proxyUrl, noProxy: [] }),
+      resolveEntry: entriesOf({ antigravity: 'fake-agy', claude: 'fake-claude' }),
+      resolveNpm: () => ({
+        command: 'fake-node',
+        args: ['npm-cli.js', 'install', '-g', '@openai/codex@latest'],
+        display: 'npm install -g @openai/codex@latest',
+      }),
+      execFile: makeExec({
+        calls: execCalls,
+        outputs: {
+          'fake-agy': '1.5.29',
+          'fake-claude': '2.1.318 (Claude Code)',
+          'fake-node': '1.0.0',
+        },
+      }),
+      fetch: async () => {
+        fetchCalls.push('fetch')
+        throw new Error('fetchImpl 不应在系统代理开启时被调用')
+      },
+    })
+    const status = await manager.status()
+    assert.equal(fetchCalls.length, 0, '版本查询应走系统代理而不是直连 fetch')
+    assert.ok(
+      hits.filter((entry) => entry.startsWith('CONNECT ')).length >= 3,
+      `三个引擎的版本查询都应经代理，实际：${hits.join(' | ')}`,
+    )
+    assert.ok(status.engines.every((item) => item.latest === null && item.latestError === '查询最新版本失败'))
+
+    const install = manager.startJob('antigravity', 'install')
+    assert.equal(install.ok, true)
+    await waitFor(() => manager.job().state === 'done')
+    const powershell = execCalls.find((call) => call.command === 'powershell.exe')
+    assert.ok(powershell, '应执行官方安装脚本')
+    assert.equal(powershell.env.HTTP_PROXY, proxyUrl)
+    assert.equal(powershell.env.HTTPS_PROXY, proxyUrl)
+    assert.equal(powershell.env.http_proxy, proxyUrl)
+    assert.equal(powershell.env.NODE_USE_ENV_PROXY, '1')
+    assert.equal(powershell.env.npm_config_proxy, proxyUrl)
+
+    const npmInstall = manager.startJob('codex', 'install')
+    assert.equal(npmInstall.ok, true)
+    await waitFor(() => manager.job().state === 'done')
+    const npm = execCalls.filter((call) => call.command === 'fake-node').at(-1)
+    assert.ok(npm, '应通过 npm 安装 Codex')
+    assert.equal(npm.env.HTTPS_PROXY, proxyUrl)
+    assert.equal(npm.env.npm_config_https_proxy, proxyUrl)
+    assert.equal(npm.env.NODE_USE_ENV_PROXY, '1')
+  } finally {
+    proxy.closeAllConnections?.()
+    await new Promise((resolve) => proxy.close(resolve))
     rmSync(dir, { recursive: true, force: true })
   }
 })
