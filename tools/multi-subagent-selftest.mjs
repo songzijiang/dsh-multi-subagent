@@ -81,7 +81,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.6.7')
+  assert.equal(pkg.version, '0.6.8')
   assert.equal(pkg.engines?.dsh, '^0.4.0-rc.1')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes("clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: pluginVersion() }"))

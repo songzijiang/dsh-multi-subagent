@@ -3,6 +3,7 @@
  * 跑法：node tools/cli-manager-selftest.mjs
  */
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -511,6 +512,59 @@ await checkAsync('系统代理开启：版本查询走代理，安装/升级子�
   } finally {
     proxy.closeAllConnections?.()
     await new Promise((resolve) => proxy.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('运行中任务暴露阶段、已下载字节与最新输出行', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const agyPath = join(dir, 'agy.exe')
+  const staging = join(dir, '.new')
+  writeFileSync(staging, Buffer.alloc(4096, 1))
+  const fetchCalls = []
+  let finishUpdate = null
+  const execFile = (command, args, _options, callback) => {
+    if (command === agyPath && args[0] === 'update') {
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      finishUpdate = () => callback(null, '', '')
+      setTimeout(() => child.stderr.emit('data', '⟳ Checking for updates...\r'), 30)
+      return child
+    }
+    if (args[args.length - 1] === '--version') {
+      callback(null, '1.5.29\n', '')
+      return undefined
+    }
+    callback(null, '', '')
+    return undefined
+  }
+  try {
+    const manager = createCliManager({
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 15, 0, 0).getTime(),
+      detectProxy: () => null,
+      resolveEntry: entriesOf({ antigravity: agyPath }),
+      resolveNpm: () => null,
+      execFile,
+      fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+    })
+    const started = manager.startJob('antigravity', 'upgrade')
+    assert.equal(started.ok, true)
+    assert.equal(started.job.phase, 'start')
+    assert.equal(started.job.downloadedBytes, 0)
+    await waitFor(() => manager.job().downloadedBytes === 4096, 2000)
+    assert.equal(manager.job().phase, 'download')
+    await waitFor(() => (manager.job().detail || '').includes('Checking for updates'), 1000)
+    assert.equal(manager.job().state, 'running')
+    assert.ok(manager.job().output.includes('Checking for updates'))
+    finishUpdate()
+    await waitFor(() => manager.job().state === 'done', 2000)
+    assert.equal(manager.job().phase, 'done')
+    assert.equal(manager.job().downloadedBytes, 4096)
+    assert.ok(Number.isFinite(manager.job().endedAt))
+  } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
