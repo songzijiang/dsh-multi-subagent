@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createAskHub } from './lib/ask-main.mjs'
+import { createCliManager } from './lib/cli-manager.mjs'
 import { createSubagentTools } from './lib/delegate.mjs'
 import { cleanupRunDiagnostics } from './lib/diagnostics.mjs'
 import { createDisclosure } from './lib/gate.mjs'
@@ -544,6 +545,7 @@ export function apply(ctx, config = {}) {
   const store = createStore(log, (sid) => notifyState(sid))
   const runs = createRuns(log)
   const welcome = createWelcomeStore({ log })
+  const cliManager = createCliManager({ log })
   const disposers = []
 
   const getWebServer = () => {
@@ -618,7 +620,7 @@ export function apply(ctx, config = {}) {
 
   let routeState = 'unknown'
   try {
-    const disposeRoutes = mountStateRoutes(ctx, { store, runs, welcome, log, uiPatchRestartRequired })
+    const disposeRoutes = mountStateRoutes(ctx, { store, runs, welcome, log, uiPatchRestartRequired, cliManager })
     if (typeof disposeRoutes === 'function') disposers.push(disposeRoutes)
     routeState = 'ok'
     log.info('状态接口已交给 webServer 挂载')

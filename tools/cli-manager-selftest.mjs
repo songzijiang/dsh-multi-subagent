@@ -1,0 +1,533 @@
+/**
+ * CLI 安装/升级管理自测：全部使用注入的 execFile / fetch / 解析器，不启动真实 CLI、不访问网络。
+ * 跑法：node tools/cli-manager-selftest.mjs
+ */
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+
+import {
+  AGY_CHANGELOG_URL,
+  NPM_LATEST_URLS,
+  compareVersions,
+  createCliManager,
+  localDateKey,
+  parseVersion,
+} from '../lib/cli-manager.mjs'
+import { resolveClaudeCommand } from '../lib/engines.mjs'
+
+let failures = 0
+function check(name, body) {
+  try {
+    body()
+    console.log(`ok - ${name}`)
+  } catch (error) {
+    failures += 1
+    console.error(`FAIL - ${name}`)
+    console.error(error)
+  }
+}
+async function checkAsync(name, body) {
+  try {
+    await body()
+    console.log(`ok - ${name}`)
+  } catch (error) {
+    failures += 1
+    console.error(`FAIL - ${name}`)
+    console.error(error)
+  }
+}
+
+const noopLog = { info() {}, warn() {} }
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
+async function waitFor(predicate, timeoutMs = 1500) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('waitFor timeout')
+    await tick()
+  }
+}
+
+function makeFetch({ versions = {}, failures = {}, counter }) {
+  return async (url) => {
+    counter.push(url)
+    if (failures[url]) throw new Error(failures[url])
+    if (url === AGY_CHANGELOG_URL) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `# Antigravity CLI Changelog\n\n<!-- x -->\n\n## ${versions.antigravity}\n- note\n`,
+      }
+    }
+    for (const [engine, target] of Object.entries(NPM_LATEST_URLS)) {
+      if (url === target) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: versions[engine] }) }
+      }
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+}
+
+function makeExec({ outputs = {}, calls, onCall }) {
+  return (command, args, options, callback) => {
+    calls.push({ command, args: [...args], env: options?.env })
+    if (typeof onCall === 'function' && onCall(command, args, options, callback) === true) return
+    if (args[args.length - 1] === '--version') {
+      const output = outputs[command]
+      if (output === undefined) {
+        callback(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), '', '')
+        return
+      }
+      if (typeof output === 'function') {
+        output(callback)
+        return
+      }
+      callback(null, `${output}\n`, '')
+      return
+    }
+    callback(null, '', '')
+  }
+}
+
+function entriesOf(map) {
+  return (engine) => (map[engine] === undefined || map[engine] === null ? null : { command: map[engine], args: [] })
+}
+
+check('版本解析与语义化比较', () => {
+  assert.equal(parseVersion('1.5.29\n'), '1.5.29')
+  assert.equal(parseVersion('2.1.318 (Claude Code)'), '2.1.318')
+  assert.equal(parseVersion('codex-cli 0.180.0'), '0.180.0')
+  assert.equal(parseVersion('v1.2.3-beta.1'), '1.2.3-beta.1')
+  assert.equal(parseVersion('no version here'), null)
+  assert.ok(compareVersions('1.6.4', '1.5.29') > 0)
+  assert.ok(compareVersions('2.1.358', '2.1.318') > 0)
+  assert.equal(compareVersions('0.180.0', '0.180.0'), 0)
+  assert.ok(compareVersions('1.0.0-alpha.1', '1.0.0') < 0)
+  assert.ok(compareVersions('2.0.0', '1.9.9') > 0)
+  assert.equal(localDateKey(new Date(2026, 11, 28, 0, 5).getTime()), '2026-12-28')
+})
+
+check('Windows 原生安装的 Claude 可被解析器找到', () => {
+  const target = 'C:\\Users\\U\\.local\\bin\\claude.exe'
+  const resolved = resolveClaudeCommand({
+    platform: 'win32',
+    env: { PATH: '' },
+    home: 'C:\\Users\\U',
+    separator: ';',
+    fileExists: () => false,
+    isExecutable: (candidate) => candidate.toLowerCase() === target.toLowerCase(),
+    realpath: (candidate) => candidate,
+  })
+  assert.ok(resolved !== null)
+  assert.equal(resolved.command, target)
+})
+
+await checkAsync('每日首次查询才真正检查，当天复用缓存、跨天重查、可强制刷新', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const stateFile = join(dir, 'check.json')
+  let clock = new Date(2026, 11, 28, 9, 0, 0).getTime()
+  const fetchCalls = []
+  const execCalls = []
+  const entries = entriesOf({ antigravity: 'fake-agy', codex: 'fake-codex', claude: 'fake-claude' })
+  const options = () => ({
+    stateFile,
+    now: () => clock,
+    log: noopLog,
+    resolveEntry: entries,
+    resolveNpm: () => null,
+    execFile: makeExec({
+      calls: execCalls,
+      outputs: { 'fake-agy': '1.5.29', 'fake-codex': 'codex-cli 0.180.0', 'fake-claude': '2.1.318 (Claude Code)' },
+    }),
+    fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+  })
+  try {
+    const manager = createCliManager(options())
+    const first = await manager.status()
+    assert.equal(fetchCalls.length, 3)
+    assert.equal(execCalls.length, 3)
+    assert.equal(first.date, '2026-12-28')
+    assert.equal(first.checkedAt, clock)
+    assert.equal(first.stale, false)
+    const byId = Object.fromEntries(first.engines.map((item) => [item.id, item]))
+    assert.equal(byId.antigravity.status, 'installed')
+    assert.equal(byId.antigravity.version, '1.5.29')
+    assert.equal(byId.antigravity.latest, '1.6.4')
+    assert.equal(byId.antigravity.upgradeAvailable, true)
+    assert.equal(byId.antigravity.action, 'upgrade')
+    assert.equal(byId.codex.upgradeAvailable, false)
+    assert.equal(byId.codex.action, null)
+    assert.equal(byId.claude.upgradeAvailable, true)
+    assert.equal(byId.claude.action, 'upgrade')
+    assert.equal(byId.claude.error, null)
+
+    const second = await manager.status()
+    assert.equal(second.checkedAt, first.checkedAt)
+    assert.equal(fetchCalls.length, 3, '同一天再次打开不重复检查')
+    assert.equal(execCalls.length, 3)
+    assert.ok(existsSync(stateFile))
+
+    // 另一个宿主实例（重启/多窗口）读到当天缓存，同样不重复检查。
+    const other = createCliManager(options())
+    const fromDisk = await other.status()
+    assert.equal(fromDisk.date, '2026-12-28')
+    assert.equal(fetchCalls.length, 3)
+    assert.equal(execCalls.length, 3)
+
+    clock += 24 * 60 * 60 * 1000
+    const nextDay = await manager.status()
+    assert.equal(fetchCalls.length, 6)
+    assert.equal(execCalls.length, 6)
+    assert.equal(nextDay.date, '2026-12-29')
+
+    const forced = await manager.status({ force: true })
+    assert.equal(fetchCalls.length, 9)
+    assert.equal(execCalls.length, 9)
+    assert.equal(forced.date, '2026-12-29')
+
+    // 跨到第三天但 cacheOnly：不检查，标 stale。
+    clock += 24 * 60 * 60 * 1000
+    const cached = await manager.status({ cacheOnly: true })
+    assert.equal(fetchCalls.length, 9)
+    assert.equal(cached.stale, true)
+    assert.equal(cached.date, '2026-12-29')
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).date, '2026-12-29')
+
+    // 缓存损坏时不崩溃，重新检查并覆盖。
+    writeFileSync(stateFile, '{ broken json')
+    const repaired = createCliManager(options())
+    const repairedStatus = await repaired.status()
+    assert.equal(repairedStatus.date, '2026-12-30')
+    assert.equal(fetchCalls.length, 12)
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).date, '2026-12-30')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('未安装 / 安装损坏 / 无法查询最新版本的状态判定', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const fetchCalls = []
+  const execCalls = []
+  try {
+    const manager = createCliManager({
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 10, 0, 0).getTime(),
+      resolveEntry: entriesOf({ codex: 'fake-codex', claude: 'fake-claude' }),
+      resolveNpm: () => null,
+      execFile: makeExec({
+        calls: execCalls,
+        outputs: {
+          'fake-codex': (callback) =>
+            callback(
+              Object.assign(new Error('Command failed'), {
+                code: 1,
+                stderr: 'Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest',
+              }),
+              '',
+              'Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest',
+            ),
+          'fake-claude': '2.1.318 (Claude Code)',
+        },
+      }),
+      fetch: makeFetch({
+        counter: fetchCalls,
+        versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' },
+        failures: { [NPM_LATEST_URLS.claude]: 'offline' },
+      }),
+    })
+    const result = await manager.status()
+    const byId = Object.fromEntries(result.engines.map((item) => [item.id, item]))
+    assert.equal(byId.antigravity.status, 'missing')
+    assert.equal(byId.antigravity.version, null)
+    assert.equal(byId.antigravity.latest, '1.6.4')
+    assert.equal(byId.antigravity.action, 'install')
+    assert.equal(byId.codex.status, 'broken')
+    assert.equal(byId.codex.action, 'install')
+    assert.ok(byId.codex.error.includes('Missing optional dependency'))
+    assert.equal(byId.claude.status, 'installed')
+    assert.equal(byId.claude.version, '2.1.318')
+    assert.equal(byId.claude.latest, null)
+    assert.equal(byId.claude.upgradeAvailable, null)
+    assert.equal(byId.claude.action, null)
+    assert.equal(byId.claude.latestError, '查询最新版本失败')
+    assert.equal(execCalls.length, 2, '未找到入口的引擎不跑 --version')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('安装任务：npm 命令白名单、单任务并发限制、完成后刷新缓存', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const fetchCalls = []
+  const execCalls = []
+  let installed = false
+  let pendingInstall = null
+  const stateFile = join(dir, 'check.json')
+  try {
+    const manager = createCliManager({
+      stateFile,
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 11, 0, 0).getTime(),
+      resolveEntry: (engine) => {
+        if (engine === 'codex') return installed ? { command: 'fake-codex', args: [] } : null
+        if (engine === 'claude') return { command: 'fake-claude', args: [] }
+        return null
+      },
+      resolveNpm: () => ({
+        command: 'fake-node',
+        args: ['npm-cli.js', 'install', '-g', '@openai/codex@latest'],
+        display: 'npm install -g @openai/codex@latest',
+      }),
+      execFile: makeExec({
+        calls: execCalls,
+        outputs: {
+          'fake-codex': 'codex-cli 0.180.0',
+          'fake-claude': '2.1.318 (Claude Code)',
+        },
+        onCall: (command, args, _options, callback) => {
+          if (command === 'fake-node') {
+            pendingInstall = () => {
+              installed = true
+              callback(null, 'added 1 package', '')
+            }
+            return true
+          }
+          return false
+        },
+      }),
+      fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+    })
+    const initial = await manager.status()
+    assert.equal(initial.engines.find((item) => item.id === 'codex').status, 'missing')
+    assert.equal(initial.engines.find((item) => item.id === 'codex').action, 'install')
+
+    const started = manager.startJob('codex', 'install')
+    assert.equal(started.ok, true)
+    assert.equal(started.job.state, 'running')
+    assert.equal(manager.job().state, 'running')
+    await waitFor(() => pendingInstall !== null)
+    assert.equal(execCalls.at(-1).command, 'fake-node')
+    assert.deepEqual(execCalls.at(-1).args, ['npm-cli.js', 'install', '-g', '@openai/codex@latest'])
+
+    const busy = manager.startJob('claude', 'upgrade')
+    assert.equal(busy.ok, false)
+    assert.equal(busy.error, 'busy')
+    assert.equal(manager.startJob('codex', 'remove').error, 'invalid-request')
+    assert.equal(manager.startJob('nope', 'install').error, 'invalid-request')
+
+    pendingInstall()
+    await waitFor(() => manager.job().state === 'done')
+    const after = await manager.status()
+    const codex = after.engines.find((item) => item.id === 'codex')
+    assert.equal(codex.status, 'installed')
+    assert.equal(codex.version, '0.180.0')
+    assert.equal(codex.action, null)
+    assert.equal(manager.job().state, 'done')
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).engines.find((item) => item.id === 'codex').status, 'installed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('升级失败保留错误信息与脱敏输出', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const fetchCalls = []
+  const execCalls = []
+  try {
+    const manager = createCliManager({
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 12, 0, 0).getTime(),
+      resolveEntry: entriesOf({ antigravity: 'fake-agy' }),
+      resolveNpm: () => null,
+      execFile: makeExec({
+        calls: execCalls,
+        outputs: { 'fake-agy': '1.5.29' },
+        onCall: (command, args, _options, callback) => {
+          if (command === 'fake-agy' && args[0] === 'update') {
+            setTimeout(() => {
+              callback(
+                Object.assign(new Error('Command failed'), { code: 1 }),
+                '',
+                'upgrade failed: TOKEN=abc123secretvalue\nsecond line',
+              )
+            }, 1)
+            return true
+          }
+          return false
+        },
+      }),
+      fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+    })
+    const started = manager.startJob('antigravity', 'upgrade')
+    assert.equal(started.ok, true)
+    await waitFor(() => manager.job().state === 'failed')
+    const failed = manager.job()
+    assert.equal(failed.error, 'upgrade failed: TOKEN=****')
+    assert.ok(!failed.output.includes('abc123secretvalue'), '任务输出必须脱敏')
+    assert.equal(execCalls.at(-1).command, 'fake-agy')
+    assert.deepEqual(execCalls.at(-1).args, ['update'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('缺少 npm 时拒绝启动 Codex 安装并给出原因', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const execCalls = []
+  try {
+    const manager = createCliManager({
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      resolveEntry: () => null,
+      resolveNpm: () => null,
+      execFile: makeExec({ calls: execCalls, outputs: {} }),
+      fetch: makeFetch({ counter: [], versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+    })
+    const result = manager.startJob('codex', 'install')
+    assert.equal(result.ok, false)
+    assert.equal(result.error, 'unavailable')
+    assert.ok(result.message.includes('npm'))
+    assert.equal(execCalls.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('官方安装脚本命令按平台固定构造', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  try {
+    for (const [platform, expected] of [
+      ['win32', 'install.ps1'],
+      ['linux', 'install.sh'],
+    ]) {
+      const execCalls = []
+      const fetchCalls = []
+      const manager = createCliManager({
+        platform,
+        stateFile: join(dir, `${platform}.json`),
+        log: noopLog,
+        now: () => new Date(2026, 11, 28, 13, 0, 0).getTime(),
+        resolveEntry: () => null,
+        resolveNpm: () => null,
+        execFile: makeExec({ calls: execCalls, outputs: {} }),
+        fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
+      })
+      for (const engine of ['antigravity', 'claude']) {
+        const started = manager.startJob(engine, 'install')
+        assert.equal(started.ok, true)
+        await waitFor(() => manager.job().state === 'done')
+        const call = execCalls.at(-1)
+        assert.ok(call.args.join(' ').includes(expected), `${platform}/${engine} 应使用 ${expected}`)
+        if (platform === 'win32') assert.equal(call.command, 'powershell.exe')
+        else assert.equal(call.command, '/bin/sh')
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('HTTP 接口：GET 状态、POST 启动任务、非法请求与忙状态', async () => {
+  const { mountStateRoutes, CLI_PATH } = await import('../lib/routes.mjs')
+  const handlers = {}
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') {
+        return {
+          register(route) {
+            handlers[route.path] = route.handler
+            return () => {}
+          },
+        }
+      }
+      return undefined
+    },
+    inject() {
+      return () => {}
+    },
+  }
+  const calls = []
+  let reply = { ok: true, job: { id: 'cli-1', engine: 'claude', action: 'upgrade', state: 'running' } }
+  const cliManager = {
+    async status({ force }) {
+      calls.push(['status', force])
+      return { date: '2026-12-28', checkedAt: 1, stale: false, engines: [], job: null }
+    },
+    startJob(engine, action) {
+      calls.push(['startJob', engine, action])
+      return reply
+    },
+  }
+  const dispose = mountStateRoutes(ctx, {
+    store: { global: () => ({}), forSession: () => ({}) },
+    runs: { list: () => [], listOutcomes: () => [], offsets: () => [], locate: () => undefined },
+    log: noopLog,
+    cliManager,
+  })
+  const call = (method, url, body) =>
+    new Promise((resolve, reject) => {
+      const res = {
+        statusCode: 0,
+        setHeader() {},
+        end(chunk) {
+          try {
+            resolve({ status: this.statusCode, body: JSON.parse(String(chunk)) })
+          } catch (error) {
+            reject(error)
+          }
+        },
+      }
+      const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
+      req.method = method
+      req.url = url
+      req.headers = {
+        host: '127.0.0.1:56458',
+        'sec-fetch-site': 'same-origin',
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      }
+      req.socket = { remoteAddress: '127.0.0.1' }
+      try {
+        Promise.resolve(handlers[CLI_PATH](req, res)).catch(reject)
+      } catch (error) {
+        reject(error)
+      }
+    })
+  try {
+    const got = await call('GET', `${CLI_PATH}?force=1`)
+    assert.equal(got.status, 200)
+    assert.equal(got.body.ok, true)
+    assert.equal(got.body.date, '2026-12-28')
+    assert.deepEqual(calls.at(-1), ['status', true])
+
+    const posted = await call('POST', CLI_PATH, { engine: 'claude', action: 'upgrade' })
+    assert.equal(posted.status, 200)
+    assert.equal(posted.body.job.engine, 'claude')
+    assert.deepEqual(calls.at(-1), ['startJob', 'claude', 'upgrade'])
+
+    reply = { ok: false, error: 'busy' }
+    const busy = await call('POST', CLI_PATH, { engine: 'claude', action: 'upgrade' })
+    assert.equal(busy.status, 409)
+    assert.equal(busy.body.error, 'busy')
+
+    reply = { ok: false, error: 'invalid-request' }
+    const invalid = await call('POST', CLI_PATH, { engine: 'x', action: 'install' })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error, 'invalid-request')
+
+    const wrongMethod = await call('DELETE', CLI_PATH)
+    assert.equal(wrongMethod.status, 405)
+  } finally {
+    dispose?.()
+  }
+})
+
+if (failures > 0) {
+  console.error(`\n${failures} check(s) failed`)
+  process.exit(1)
+}
+console.log('\ncli-manager selftest passed')
