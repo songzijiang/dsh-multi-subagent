@@ -4,10 +4,14 @@
  */
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import {
   applySystemProxyEnv,
   detectSystemProxy,
+  downloadFileViaProxy,
   fetchTextViaProxy,
   parseScutilProxy,
   parseWindowsProxyOverride,
@@ -293,6 +297,54 @@ await checkAsync('fetchTextViaProxy：绝对 URI HTTP 代理 + Basic 认证 + �
     target.closeAllConnections?.()
     await new Promise((resolve) => proxy.close(resolve))
     await new Promise((resolve) => target.close(resolve))
+  }
+})
+
+await checkAsync('downloadFileViaProxy：流式下载、Content-Length 与进度回调', async () => {
+  const payload = Buffer.concat([Buffer.alloc(200_000, 0x61), Buffer.from('END')])
+  const target = http.createServer((req, res) => {
+    res.setHeader('content-length', String(payload.length))
+    res.end(payload)
+  })
+  await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve))
+  const targetUrl = `http://127.0.0.1:${target.address().port}/binary`
+  const proxy = http.createServer((req, res) => {
+    const upstream = http.request(
+      { host: '127.0.0.1', port: target.address().port, path: new URL(req.url).pathname, method: req.method },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode, upstreamRes.headers)
+        upstreamRes.pipe(res)
+      },
+    )
+    upstream.on('error', (error) => {
+      res.statusCode = 502
+      res.end(String(error))
+    })
+    upstream.end()
+  })
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-proxy-download-'))
+  const dest = join(dir, 'download.bin')
+  const progress = []
+  try {
+    const result = await downloadFileViaProxy(targetUrl, { http: proxyUrl }, dest, {
+      timeoutMs: 5000,
+      onProgress: (item) => progress.push(item),
+    })
+    assert.equal(result.downloadedBytes, payload.length)
+    assert.equal(result.totalBytes, payload.length)
+    assert.ok(readFileSync(dest).equals(payload))
+    assert.ok(progress.length > 0)
+    const last = progress[progress.length - 1]
+    assert.equal(last.downloadedBytes, payload.length)
+    assert.equal(last.totalBytes, payload.length)
+  } finally {
+    proxy.closeAllConnections?.()
+    target.closeAllConnections?.()
+    await new Promise((resolve) => proxy.close(resolve))
+    await new Promise((resolve) => target.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

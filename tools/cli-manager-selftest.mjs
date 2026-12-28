@@ -11,6 +11,7 @@ import { Readable } from 'node:stream'
 
 import {
   AGY_CHANGELOG_URL,
+  AGY_UPDATER_URL,
   NPM_LATEST_URLS,
   compareVersions,
   createCliManager,
@@ -347,13 +348,13 @@ await checkAsync('升级失败保留错误信息与脱敏输出', async () => {
       log: noopLog,
       detectProxy: () => null,
       now: () => new Date(2026, 11, 28, 12, 0, 0).getTime(),
-      resolveEntry: entriesOf({ antigravity: 'fake-agy' }),
+      resolveEntry: entriesOf({ claude: 'fake-claude' }),
       resolveNpm: () => null,
       execFile: makeExec({
         calls: execCalls,
-        outputs: { 'fake-agy': '1.5.29' },
+        outputs: { 'fake-claude': '2.1.318 (Claude Code)' },
         onCall: (command, args, _options, callback) => {
-          if (command === 'fake-agy' && args[0] === 'update') {
+          if (command === 'fake-claude' && args[0] === 'update') {
             setTimeout(() => {
               callback(
                 Object.assign(new Error('Command failed'), { code: 1 }),
@@ -368,13 +369,13 @@ await checkAsync('升级失败保留错误信息与脱敏输出', async () => {
       }),
       fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
     })
-    const started = manager.startJob('antigravity', 'upgrade')
+    const started = manager.startJob('claude', 'upgrade')
     assert.equal(started.ok, true)
     await waitFor(() => manager.job().state === 'failed')
     const failed = manager.job()
     assert.equal(failed.error, 'upgrade failed: TOKEN=****')
     assert.ok(!failed.output.includes('abc123secretvalue'), '任务输出必须脱敏')
-    assert.equal(execCalls.at(-1).command, 'fake-agy')
+    assert.equal(execCalls.at(-1).command, 'fake-claude')
     assert.deepEqual(execCalls.at(-1).args, ['update'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -516,15 +517,12 @@ await checkAsync('系统代理开启：版本查询走代理，安装/升级子�
   }
 })
 
-await checkAsync('运行中任务暴露阶段、已下载字节与最新输出行', async () => {
+await checkAsync('运行中任务暴露最新输出行（流式子进程输出）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
-  const agyPath = join(dir, 'agy.exe')
-  const staging = join(dir, '.new')
-  writeFileSync(staging, Buffer.alloc(4096, 1))
   const fetchCalls = []
   let finishUpdate = null
   const execFile = (command, args, _options, callback) => {
-    if (command === agyPath && args[0] === 'update') {
+    if (command === 'fake-claude' && args[0] === 'update') {
       const child = new EventEmitter()
       child.stdout = new EventEmitter()
       child.stderr = new EventEmitter()
@@ -533,7 +531,7 @@ await checkAsync('运行中任务暴露阶段、已下载字节与最新输出�
       return child
     }
     if (args[args.length - 1] === '--version') {
-      callback(null, '1.5.29\n', '')
+      callback(null, '2.1.318 (Claude Code)\n', '')
       return undefined
     }
     callback(null, '', '')
@@ -545,25 +543,215 @@ await checkAsync('运行中任务暴露阶段、已下载字节与最新输出�
       log: noopLog,
       now: () => new Date(2026, 11, 28, 15, 0, 0).getTime(),
       detectProxy: () => null,
-      resolveEntry: entriesOf({ antigravity: agyPath }),
+      resolveEntry: entriesOf({ claude: 'fake-claude' }),
       resolveNpm: () => null,
       execFile,
       fetch: makeFetch({ counter: fetchCalls, versions: { antigravity: '1.6.4', codex: '0.180.0', claude: '2.1.358' } }),
     })
-    const started = manager.startJob('antigravity', 'upgrade')
+    const started = manager.startJob('claude', 'upgrade')
     assert.equal(started.ok, true)
     assert.equal(started.job.phase, 'start')
-    assert.equal(started.job.downloadedBytes, 0)
-    await waitFor(() => manager.job().downloadedBytes === 4096, 2000)
-    assert.equal(manager.job().phase, 'download')
     await waitFor(() => (manager.job().detail || '').includes('Checking for updates'), 1000)
     assert.equal(manager.job().state, 'running')
     assert.ok(manager.job().output.includes('Checking for updates'))
     finishUpdate()
     await waitFor(() => manager.job().state === 'done', 2000)
     assert.equal(manager.job().phase, 'done')
-    assert.equal(manager.job().downloadedBytes, 4096)
     assert.ok(Number.isFinite(manager.job().endedAt))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function agyManifestFetch(counter, { version = '1.6.4', url, sha512 } = {}) {
+  const manifestUrl = `${AGY_UPDATER_URL}manifests/windows_amd64.json`
+  return async (target) => {
+    counter.push(target)
+    if (target === manifestUrl) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version, url, sha512 }) }
+    }
+    if (target === AGY_CHANGELOG_URL) {
+      return { ok: true, status: 200, text: async () => `# Changelog\n\n## ${version}\n- note\n` }
+    }
+    if (target === NPM_LATEST_URLS.codex) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: '0.180.0' }) }
+    }
+    if (target === NPM_LATEST_URLS.claude) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ version: '2.1.358' }) }
+    }
+    throw new Error(`unexpected url ${target}`)
+  }
+}
+
+await checkAsync('Antigravity 升级：官方清单 + 系统代理下载 + SHA-512 校验 + 进度与原子替换', async () => {
+  const { createHash } = await import('node:crypto')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const agyPath = join(dir, 'agy.exe')
+  const newContent = 'NEW-AGY-1.6.4'
+  writeFileSync(agyPath, 'OLD-AGY-1.5.29')
+  const sha512 = createHash('sha512').update(newContent).digest('hex')
+  const downloadUrl =
+    'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-test/windows-x64/cli.exe'
+  const fetchCalls = []
+  const proxyFetchCalls = []
+  let downloadMeta = null
+  let releaseDownload = null
+  const downloadGate = new Promise((resolve) => {
+    releaseDownload = resolve
+  })
+  const execFile = (command, args, _options, callback) => {
+    if (args[args.length - 1] === '--version') {
+      let content = ''
+      try {
+        content = readFileSync(command, 'utf8')
+      } catch {
+        /* ignore */
+      }
+      callback(null, content.includes('1.6.4') ? '1.6.4\n' : '1.5.29\n', '')
+      return undefined
+    }
+    callback(null, '', '')
+    return undefined
+  }
+  try {
+    const manager = createCliManager({
+      platform: 'win32',
+      arch: 'x64',
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 16, 0, 0).getTime(),
+      detectProxy: () => ({ http: 'http://127.0.0.1:10808', https: 'http://127.0.0.1:10808', noProxy: [] }),
+      resolveEntry: entriesOf({ antigravity: agyPath }),
+      resolveNpm: () => null,
+      execFile,
+      downloadFile: async (url, destPath, meta) => {
+        downloadMeta = { url, destPath, meta }
+        meta.onProgress?.({ downloadedBytes: 4096, totalBytes: 8192 })
+        await downloadGate
+        writeFileSync(destPath, newContent)
+        meta.onProgress?.({ downloadedBytes: newContent.length, totalBytes: newContent.length })
+        return { downloadedBytes: newContent.length, totalBytes: newContent.length }
+      },
+      fetch: async () => {
+        throw new Error('系统代理开启时不应直连 fetch')
+      },
+      proxyFetchText: async (target, proxy) => {
+        proxyFetchCalls.push({ target, proxy })
+        const response = await agyManifestFetch(fetchCalls, { url: downloadUrl, sha512 })(target)
+        return await response.text()
+      },
+    })
+    const started = manager.startJob('antigravity', 'upgrade')
+    assert.equal(started.ok, true)
+    await waitFor(() => manager.job().downloadedBytes === 4096, 2000)
+    assert.equal(manager.job().phase, 'download')
+    assert.equal(manager.job().totalBytes, 8192)
+    assert.equal(manager.job().percent, 50)
+    assert.equal(downloadMeta.url, downloadUrl)
+    assert.equal(downloadMeta.meta.proxy.https, 'http://127.0.0.1:10808')
+    assert.ok(proxyFetchCalls.some((item) => item.target === `${AGY_UPDATER_URL}manifests/windows_amd64.json`))
+    assert.equal(proxyFetchCalls[0].proxy.https, 'http://127.0.0.1:10808')
+    assert.ok(manager.job().detail.includes('下载 1.6.4'))
+    releaseDownload()
+    await waitFor(() => manager.job().state === 'done', 3000)
+    assert.equal(manager.job().phase, 'done')
+    assert.equal(manager.job().percent, 100)
+    assert.equal(readFileSync(agyPath, 'utf8'), newContent)
+    assert.equal(existsSync(`${agyPath}.bak`), false, '成功后备份应删除')
+    assert.ok(!existsSync(downloadMeta.destPath), '临时下载文件应已改名')
+    const cached = JSON.parse(readFileSync(join(dir, 'check.json'), 'utf8'))
+    const agy = cached.engines.find((item) => item.id === 'antigravity')
+    assert.equal(agy.version, '1.6.4')
+    assert.equal(agy.action, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('Antigravity 升级：SHA-512 不匹配时报错且不改动旧版本', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const agyPath = join(dir, 'agy.exe')
+  writeFileSync(agyPath, 'OLD-AGY-1.5.29')
+  const downloadUrl =
+    'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-test/windows-x64/cli.exe'
+  const fetchCalls = []
+  let stagingPath = ''
+  const execFile = (command, args, _options, callback) => {
+    if (args[args.length - 1] === '--version') {
+      let content = ''
+      try {
+        content = readFileSync(command, 'utf8')
+      } catch {
+        /* ignore */
+      }
+      callback(null, content.includes('1.6.4') ? '1.6.4\n' : '1.5.29\n', '')
+      return undefined
+    }
+    callback(null, '', '')
+    return undefined
+  }
+  try {
+    const manager = createCliManager({
+      platform: 'win32',
+      arch: 'x64',
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 17, 0, 0).getTime(),
+      detectProxy: () => null,
+      resolveEntry: entriesOf({ antigravity: agyPath }),
+      resolveNpm: () => null,
+      execFile,
+      downloadFile: async (_url, destPath, meta) => {
+        stagingPath = destPath
+        writeFileSync(destPath, 'TAMPERED-BYTES')
+        meta.onProgress?.({ downloadedBytes: 14, totalBytes: 14 })
+        return { downloadedBytes: 14, totalBytes: 14 }
+      },
+      fetch: agyManifestFetch(fetchCalls, { url: downloadUrl, sha512: '0'.repeat(128) }),
+    })
+    manager.startJob('antigravity', 'upgrade')
+    await waitFor(() => manager.job().state === 'failed', 2000)
+    assert.ok(manager.job().error.includes('SHA-512 校验失败'))
+    assert.equal(readFileSync(agyPath, 'utf8'), 'OLD-AGY-1.5.29', '旧版本必须保留')
+    assert.equal(existsSync(`${agyPath}.bak`), false)
+    assert.ok(stagingPath !== '' && !existsSync(stagingPath), '校验失败后临时文件应清理')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('Antigravity 升级：拒绝官方清单以外的下载地址', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-manager-'))
+  const agyPath = join(dir, 'agy.exe')
+  writeFileSync(agyPath, 'OLD-AGY-1.5.29')
+  const fetchCalls = []
+  const execFile = (_command, args, _options, callback) => {
+    if (args[args.length - 1] === '--version') callback(null, '1.5.29\n', '')
+    else callback(null, '', '')
+  }
+  try {
+    const manager = createCliManager({
+      platform: 'win32',
+      arch: 'x64',
+      stateFile: join(dir, 'check.json'),
+      log: noopLog,
+      now: () => new Date(2026, 11, 28, 18, 0, 0).getTime(),
+      detectProxy: () => null,
+      resolveEntry: entriesOf({ antigravity: agyPath }),
+      resolveNpm: () => null,
+      execFile,
+      downloadFile: async () => {
+        throw new Error('不应下载不受信任的地址')
+      },
+      fetch: agyManifestFetch(fetchCalls, {
+        url: 'https://evil.example.com/antigravity-public/antigravity-cli/x.exe',
+        sha512: 'a'.repeat(128),
+      }),
+    })
+    manager.startJob('antigravity', 'upgrade')
+    await waitFor(() => manager.job().state === 'failed', 2000)
+    assert.ok(manager.job().error.includes('不受信任'))
+    assert.equal(readFileSync(agyPath, 'utf8'), 'OLD-AGY-1.5.29')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
