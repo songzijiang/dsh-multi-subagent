@@ -43,7 +43,7 @@
   - `fresh=true` 开新会话；省略则按「DSH 会话 + 引擎」续接上一次对话。
   - `title` 必填，首选 ≤20 字任务短名，不加工具名前缀、引号，不照抄 prompt。
   - 开关关闭时（新会话）工具从模型上下文隐藏；误调由 guard 拦下。`ext_subagent_reply` 始终可用，保证关闭开关后仍能回答已启动子代理的提问。
-- `ext_subagent_status(run?, lines?)`：只读查询本会话正在运行的任务（标题、引擎、耗时、工具次数、用量、最近事件），只返回本会话；不启动、不终止、不改设置。
+- `ext_subagent_status(run?, lines?)`：只读查询本会话正在运行的任务（标题、引擎、耗时、工具次数、累计上下文用量、最近事件），只返回本会话；不启动、不终止、不改设置。
 - `ext_subagent_reply(questionId, answer)`：回答子代理通过 `ask_main_agent` 提出的问题。阻塞模式继续等待最终结果，后台模式送达即返回。
 - 失败不会自动改跑本地模型；结果说明原因并交回主会话。
 
@@ -129,6 +129,8 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 全部 / 自定义」。五档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`，全部档还提到 `ext_subagent_reply`），不会把 agy 规则写死到其他引擎。「全部」档除消息传递与后勤外把所有任务交给子代理，主模型只负责转达请求、补齐上下文与子代理需要的工具和信息。自定义档按原文注入；同一会话切引擎、改倾向会带「【规则更新】」重新注入，改模型/权限/刷新模型列表不重注。面板预览与注入正文来自同一份后端渲染结果（`GET /state` 的 `promptPresetsByEngine`）。
 
+「均衡」档（0.6.4 起）带省额度约束：独立评审/验收、无关问题或一句话确认传 `fresh=true`；同一子代理会话最多连续续接 3 轮；同一改动只验收一次，小改动由主模型自检；审计、实现、验证拆开做，prompt 限住要读的文件与输出长度；长报告写文件、只回 ≤300 字摘要；探活、连通性检查与单次确认不委派。
+
 ## 首次使用与自动自检
 
 新装并完全重启 DSH 后默认开启、权限为文件操作。首次进入会弹欢迎弹窗，介绍引擎、委派与权限注意事项；点「开始使用」、关闭按钮、遮罩或 Esc 后写入 `$DSH_HOME/multi-subagent-welcome.json`，之后不再弹（删除该文件并重启可重触发）。
@@ -165,6 +167,8 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 **脱敏**：实时日志、ACP 日志、诊断证据、工具错误回传都会脱敏：环境变量式键名（`DEEPSEEK_API_KEY=`、`ANTHROPIC_AUTH_TOKEN=` 等）、Authorization/Cookie、URL 凭据与 query token、常见裸密钥（`sk-`、`ghp_`、`AIza`、JWT 等）和 PEM 私钥。裸 `key` 不再当敏感键，避免把 `invalid api key` 之类诊断文案误抹。日志按每次运行的随机 `runTag` 标注并在读取时精确过滤，跨会话不串读。
 
 **数据面**：`/api/dsh-multi-subagent/state`、`/runs`、`/events`、`/quota`、`/models`、`/welcome`，以及问询 MCP 端点 `/api/dsh-multi-subagent/mcp`。HTTP 校验环回地址、`Host`、`Origin` / `Referer` 同端口与 JSON Content-Type；`/runs` 不带 `sid` 时返回全部会话的运行供右侧全局分栏使用，终止请求仍按 `sid` 校验归属；`/events` 必须带 `callId` 且只返回该次运行在日志里的偏移窗口；`/state` 不返回其他会话的 `usage`。
+
+**用量统计**：运行卡片、`ext_subagent_status` 与 `usage.tokens` 统计一次运行里各步 `[用量]` 之和（近似各步送进模型的上下文总量），不再只取最后一条。实时日志里每行 `[用量] N / size` 仍是该步的上下文占用，不是单次账单；累加值也不等于计费 token。插件显示与累计的 `usage.tokens` 是上下文处理量的近似，不是费用。升级到 0.6.4 之前已累计的 `usage.tokens` 仍是旧口径（每轮末次上下文），未回溯换算；升级后的增量按新口径累加。
 
 ## 命名与兼容
 

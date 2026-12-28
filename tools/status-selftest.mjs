@@ -46,6 +46,7 @@ try {
     '14:00:01 [思考] 先读入口',
     '14:00:02 [工具] read: index.js',
     '14:00:03 [用量] 1200 / 2000000',
+    '14:00:04 [用量] 800 / 2000000',
     '14:00:09 [退出] 完成，用时 8s',
     '',
   ].join('\n')
@@ -139,13 +140,13 @@ try {
     assert.equal(a.engine, 'antigravity')
     assert.equal(b.engine, 'codex')
 
-    // A 只看第一段：1 次真实工具调用、用量 1200。
+    // A 只看第一段：1 次真实工具调用、累计用量 1200 + 800 = 2000。
     assert.equal(a.toolCalls, 1, `A 的工具次数应为 1，实际 ${a.toolCalls}`)
-    assert.equal(a.tokens, 1200)
+    assert.equal(a.tokens, 2000)
     assert.ok(a.events.some((line) => line.includes('index.js')))
     assert.ok(!a.events.some((line) => line.includes('sync.mjs')), 'A 不该看到 B 的事件')
 
-    // B 只看第二段：2 次真实工具调用（状态行不算）、用量 3400。
+    // B 只看第二段：2 次真实工具调用（状态行不算）、累计用量 3400。
     assert.equal(b.toolCalls, 2, `B 的工具次数应为 2，实际 ${b.toolCalls}`)
     assert.equal(b.tokens, 3400)
     assert.ok(b.events.some((line) => line.includes('sync.mjs')))

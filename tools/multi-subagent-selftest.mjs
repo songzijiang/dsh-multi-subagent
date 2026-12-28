@@ -81,7 +81,7 @@ console.log('dsh-multi-subagent 自测')
 
 check('包名/版本/元数据与发布文件清单', () => {
   assert.equal(pkg.name, 'dsh-multi-subagent')
-  assert.equal(pkg.version, '0.6.3')
+  assert.equal(pkg.version, '0.6.4')
   assert.equal(pkg.engines?.dsh, '^0.4.0-rc.1')
   const cliQuotaSource = readFileSync(join(root, 'lib', 'cli-quota.mjs'), 'utf8')
   assert.ok(cliQuotaSource.includes("clientInfo: { name: 'dsh-multi-subagent', title: 'DSH multi-subagent', version: pluginVersion() }"))
@@ -1773,6 +1773,16 @@ check('live-log 任务事件：TASK_LINE_LIMIT=20000 完整保留，思考仍按
     assert.equal(stats.toolCalls, 1, '任务行内的 [工具] 字样不得计入工具调用')
     assert.equal(stats.tokens, 0, '任务行内的 [用量] 字样不得污染用量统计')
     assert.equal(stats.seconds, 0, '任务行内的 [退出] 字样不得污染耗时统计')
+    const summed = summarizeEvents([
+      '10:00:01 [用量] 1200 / 2000000',
+      '10:00:02 [工具] read: a.js',
+      '10:00:03 [用量] 3400 / 2000000',
+      '10:00:05 [工具] update_steps',
+      '10:00:09 [退出] 完成，用时 8s',
+    ])
+    assert.equal(summed.toolCalls, 1, 'update_steps 不计入工具调用')
+    assert.equal(summed.tokens, 4600, 'tokens 应为各步 [用量] 之和，而非最后一条')
+    assert.equal(summed.seconds, 8)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
