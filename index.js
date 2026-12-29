@@ -22,7 +22,7 @@ import { createCliManager } from './lib/cli-manager.mjs'
 import { createSubagentTools } from './lib/delegate.mjs'
 import { cleanupRunDiagnostics } from './lib/diagnostics.mjs'
 import { createDisclosure } from './lib/gate.mjs'
-import { ASK_MCP_PATH, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
+import { ASK_MCP_PATH, CONVERSATIONS_TOOL_NAME, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
 import { sanitize } from './lib/live-log.mjs'
 import { mountWebServerRoutes } from './lib/http-utils.mjs'
 import { createOutcomeStore } from './lib/outcomes.mjs'
@@ -217,6 +217,9 @@ export function createRuns(log) {
       name: run.name,
       engine: run.engine,
       mode: run.mode,
+      ...(typeof run.conversationId === 'string' && run.conversationId !== ''
+        ? { conversationId: run.conversationId }
+        : {}),
     })
   }
 
@@ -242,6 +245,19 @@ export function createRuns(log) {
     }
   }
 
+  /** 兜底结束会话运行：清理未启动成功的空记录并释放租约；不依赖 provider 是否及时结算 activation.result。 */
+  const settleRunConversation = async (run) => {
+    try {
+      if (typeof run?.finishConversation === 'function') {
+        await run.finishConversation()
+      } else {
+        run?.releaseConversationLease?.()
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   const dispose = async (id) => {
     const run = runs.get(id)
     if (run === undefined) return false
@@ -251,6 +267,7 @@ export function createRuns(log) {
     } catch (error) {
       log?.warn?.(`终止运行失败：${messageOf(error)}`)
     }
+    await settleRunConversation(run)
     // 手动终止的终局已确定：在从 active 表移除前写入，下一次轮询不会空窗闪回灰横杠。
     recordCanceled(run)
     runs.delete(id)
@@ -314,6 +331,10 @@ export function createRuns(log) {
         liveOffset: Number.isFinite(liveOffset) && liveOffset >= 0 ? liveOffset : -1,
         promptHead: typeof meta?.promptHead === 'string' ? meta.promptHead.trim() : '',
         runTag: typeof meta?.runTag === 'string' && /^[a-z0-9]{6,16}$/.test(meta.runTag) ? meta.runTag : '',
+        conversationId:
+          typeof meta?.conversationId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(meta.conversationId)
+            ? meta.conversationId
+            : '',
       })
       return id
     },
@@ -361,6 +382,7 @@ export function createRuns(log) {
         liveOffset: run.liveOffset,
         promptHead: run.promptHead,
         runTag: run.runTag,
+        conversationId: run.conversationId,
       }))
     },
     /**
@@ -377,6 +399,12 @@ export function createRuns(log) {
         name: typeof meta.name === 'string' ? meta.name : source.name,
         engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
         mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
+        conversationId:
+          typeof meta.conversationId === 'string'
+            ? meta.conversationId
+            : typeof source.conversationId === 'string'
+              ? source.conversationId
+              : '',
         ...(meta.diagnosis && typeof meta.diagnosis === 'object' ? { diagnosis: meta.diagnosis } : {}),
       })
       if (run !== undefined) {
@@ -422,12 +450,18 @@ export function createRuns(log) {
       pending.clear()
       for (const run of runs.values()) {
         killed.add(run.id)
-        recordCanceled(run)
         try {
           void run.activation?.dispose?.()
         } catch {
           /* ignore */
         }
+        try {
+          if (typeof run.finishConversationSync === 'function') run.finishConversationSync()
+          else run.releaseConversationLease?.()
+        } catch {
+          /* ignore */
+        }
+        recordCanceled(run)
       }
       runs.clear()
     },
@@ -584,8 +618,10 @@ export function apply(ctx, config = {}) {
     if (typeof disposeTool === 'function') disposers.push(disposeTool)
     const disposeReply = ctx.tools.register(tools.replyTool)
     if (typeof disposeReply === 'function') disposers.push(disposeReply)
+    const disposeConversations = ctx.tools.register(tools.conversationsTool)
+    if (typeof disposeConversations === 'function') disposers.push(disposeConversations)
     toolState = 'ok'
-    log.info(`已注册 ${TOOL_NAME} / ${REPLY_TOOL_NAME} 工具`)
+    log.info(`已注册 ${TOOL_NAME} / ${REPLY_TOOL_NAME} / ${CONVERSATIONS_TOOL_NAME} 工具`)
   } catch (error) {
     toolState = `failed: ${messageOf(error)}`
     log.warn(`注册 ${TOOL_NAME} 工具失败：${messageOf(error)}`)
@@ -609,10 +645,16 @@ export function apply(ctx, config = {}) {
   try {
     // ext_subagent_reply 不随开关隐藏：关闭开关后仍可能有已启动的后台子代理提问，
     // 主 agent 必须能回答它，否则子代理会一直等到问答超时。
-    const disclosure = createDisclosure(ctx, { store, log, toolNames: [TOOL_NAME, STATUS_TOOL_NAME] })
+    const disclosure = createDisclosure(ctx, {
+      store,
+      log,
+      toolNames: [TOOL_NAME, STATUS_TOOL_NAME, CONVERSATIONS_TOOL_NAME],
+    })
     notifyState = (sid) => disclosure.resync(sid)
     disclosureState = 'ok'
-    log.info(`披露层已就绪：${TOOL_NAME} / ${STATUS_TOOL_NAME} 按会话开关决定是否进模型上下文；${REPLY_TOOL_NAME} 始终可用`)
+    log.info(
+      `披露层已就绪：${TOOL_NAME} / ${STATUS_TOOL_NAME} / ${CONVERSATIONS_TOOL_NAME} 按会话开关决定是否进模型上下文；${REPLY_TOOL_NAME} 始终可用`,
+    )
   } catch (error) {
     disclosureState = `failed: ${messageOf(error)}`
     log.warn(`披露层挂载失败（工具将始终可见）：${messageOf(error)}`)

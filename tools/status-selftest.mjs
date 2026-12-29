@@ -172,6 +172,18 @@ try {
     assert.equal(out.runs[0].id, 'child-1')
   })
 
+  await checkAsync('按 conversation_id 过滤', async () => {
+    const runC = { ...runB, id: 'child-conv', title: '审查 C', conversationId: 'conv-1234567890abcdef' }
+    const tool = createStatusTool({ runs: makeRuns([runA, runB, runC]), log: {} })
+    const out = await tool.execute({ run: 'conv-1234567890abcdef' }, execA)
+    assert.equal(out.runs.length, 1)
+    assert.equal(out.runs[0].id, 'child-conv')
+    assert.match(out.summary, /conversation_id=conv-1234567890abcdef/)
+    const partial = await tool.execute({ run: '1234567890' }, execA)
+    assert.equal(partial.runs.length, 1)
+    assert.equal(partial.runs[0].id, 'child-conv')
+  })
+
   await checkAsync('找不到匹配时说明当前有几个在跑', async () => {
     const tool = createStatusTool({ runs: makeRuns([runA, runB]), log: {} })
     const out = await tool.execute({ run: '不存在' }, execA)
