@@ -3,7 +3,7 @@
  * 跑法：node tools/run-archive-selftest.mjs
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -91,6 +91,17 @@ check('脱敏与体积/事件上限', () => {
   assert.equal(archive.get('hint', 's1').eventsTruncated, true, '上游窗口截断标记必须保留')
   assert.equal(archive.record(entry({ id: 'spaces', prompt: ' '.repeat(5000) + '正文' })), true)
   assert.equal(archive.get('spaces', 's1').prompt, '正文', '前置空白不得挤占有效字符窗口')
+  assert.equal(archive.record(entry({ id: 'cancel-reply', status: 'canceled', reply: '', endedAt: 500 })), true)
+  assert.equal(archive.fillReply('cancel-reply', 's1', '已产出的部分回复'), true)
+  assert.equal(archive.get('cancel-reply', 's1').reply, '已产出的部分回复')
+  assert.equal(archive.fillReply('cancel-reply', 's1', '再次覆盖'), false, '部分回复只补填一次')
+  assert.equal(archive.record(entry({
+    id: 'truncated-pem',
+    prompt: '-----BEGIN PRIVATE KEY-----\n' + 'A'.repeat(300000),
+  })), true)
+  const pem = archive.get('truncated-pem', 's1').prompt
+  assert.ok(!pem.includes('AAAA'), '硬上限截断后的 PEM 正文不得明文落盘')
+  assert.ok(pem.startsWith('[redacted private key]'))
 })
 
 check('持久化重载、损坏原文件备份与容量淘汰', () => {
@@ -111,10 +122,7 @@ check('持久化重载、损坏原文件备份与容量淘汰', () => {
   assert.ok(existsSync(corrupt))
   assert.ok(readdirSync(dir).some((name) => name.startsWith('corrupt.json.corrupt-')), '覆盖前备份损坏原文件')
   assert.doesNotThrow(() => JSON.parse(readFileSync(corrupt, 'utf8')))
-  for (const [name, body] of [
-    ['shape.json', '{"nonsense":true}'],
-    ['future.json', '{"version":999,"runs":[]}'],
-  ]) {
+  for (const [name, body] of [['shape.json', '{"nonsense":true}']]) {
     const shapeFile = join(dir, name)
     writeFileSync(shapeFile, body, 'utf8')
     const shapeArchive = createRunArchive({ file: shapeFile, log: { warn: (message) => warnings.push(message) } })
@@ -122,6 +130,23 @@ check('持久化重载、损坏原文件备份与容量淘汰', () => {
     assert.ok(readdirSync(dir).some((entry) => entry.startsWith(name + '.corrupt-')), `${name} 覆盖前必须备份`)
     assert.doesNotThrow(() => JSON.parse(readFileSync(shapeFile, 'utf8')))
   }
+  const futureFile = join(dir, 'future.json')
+  const futureBody = '{"version":999,"entries":[]}'
+  writeFileSync(futureFile, futureBody, 'utf8')
+  const futureArchive = createRunArchive({ file: futureFile, log: { warn: (message) => warnings.push(message) } })
+  assert.equal(futureArchive.record(entry({ id: 'memory-only' })), true, '高版本仍可内存归档')
+  assert.equal(readFileSync(futureFile, 'utf8'), futureBody, '高版本原文件不得被降级覆盖')
+  assert.ok(futureArchive.get('memory-only', 's1'), '内存归档应可查询')
+  const blockedDir = join(dir, 'blocked-as-dir')
+  mkdirSync(blockedDir)
+  const blockedArchive = createRunArchive({ file: blockedDir, log: { warn: (message) => warnings.push(message) } })
+  assert.equal(blockedArchive.record(entry({ id: 'io-blocked' })), true)
+  assert.ok(statSync(blockedDir).isDirectory(), '读取失败时不得移动或覆盖原路径')
+  const floorArchive = createRunArchive({ limit: 21 })
+  for (let i = 0; i < 30; i += 1) floorArchive.record(entry({ id: 's1-' + i, sid: 's1', endedAt: i + 1 }))
+  floorArchive.record(entry({ id: 's2-0', sid: 's2', endedAt: 100 }))
+  assert.equal(floorArchive.size, 21)
+  assert.equal(floorArchive.list({ sid: 's2' }).length, 1, '单会话刷屏不得挤掉其他会话的全部归档')
   assert.equal(RUN_ARCHIVE_LIMIT, 300)
 })
 

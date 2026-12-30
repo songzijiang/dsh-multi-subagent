@@ -31,7 +31,7 @@
   - `allow` 下 Antigravity 放行工具授权请求；Codex 使用 `--dangerously-bypass-approvals-and-sandbox`；Claude 使用 `--permission-mode bypassPermissions --dangerously-skip-permissions`。
   - `reject` 下 Antigravity 拒绝全部工具授权（只放行 `ask_main_agent`），Codex 用只读沙箱，Claude 用 `dontAsk` 且只允许 `ask_main_agent`。
   - 字段缺失时按新装默认；字段值非法（手改坏了）按 `reject`；设置文件损坏或不可读时回退为关闭 + `reject`。
-- **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID。Antigravity 的思考强度已包含在模型名里（如 `gemini-4-carbon-high`）；Codex / Claude 的 `effort` 是独立参数。
+- **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID；手动 ID 以字母或数字开头，可含字母、数字、点、下划线、连字符、斜杠、冒号和 `@`（如第三方网关/Bedrock/Vertex 模型名），最长 200 字符。Antigravity 的思考强度已包含在模型名里（如 `gemini-4-carbon-high`）；Codex / Claude 的 `effort` 是独立参数。
 - **启动与进程清理**：三个 ACP 后端都用宿主 Node（`DSH_NODE_EXECUTABLE || process.execPath`，配合 `ELECTRON_RUN_AS_NODE=1`）启动 shim，不依赖子进程 `PATH` 里的 `node`。启动原生 CLI 时自动剔除 `ELECTRON_RUN_AS_NODE`。Windows 上查询模型、额度、运行都不弹控制台窗，终止进程树走 `taskkill /T /F`；macOS / Linux 以独立进程组启动子 CLI，终止时先发 `SIGTERM`，超时升级 `SIGKILL` 整组回收。
 - **CLI 入口发现**：新环境变量优先，其次 `PATH`，再查各平台常见目录。Windows 的 agy 还会回退 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe`；macOS / Linux 额外扫描 `/usr/local/bin`、`~/.local/bin`、pnpm / bun / volta 与 nvm / fnm 版本目录（macOS 另含 `/opt/homebrew/bin`、asdf / mise），并按 POSIX 可执行位校验，agy 另回退 `~/.gemini/bin/agy`。Codex 覆盖 win32 / darwin / linux × x64 / arm64 六种平台包，优先直连原生二进制；npm 全局包装缺平台二进制（半装坏掉）时跳过它，继续找并最后回退 `~/.codex/packages/app-server-daemon/releases/*/bin/codex(.exe)` 里可用的版本，全部找不到才回退 `codex.js`；Claude 原生二进制直连，npm 包装脚本（含 POSIX symlink 指向 `cli.js` / `cli-wrapper.cjs`）经宿主 Node 启动。宿主的当前会话覆盖文件会把已解析的绝对路径传给 shim，避免两边 `PATH` 不一致。
 - **额度显示**：Antigravity 走 `/quota`；Codex 官方账号走 app-server 的 `account/rateLimits/read`；Claude 官方账号读取 `~/.claude.json` 的 `cachedUsageUtilization`（过期、换号或窗口已重置时提示去 `/usage` 刷新）；指向 DeepSeek API 时显示该账户余额。API Key 按量计费不显示订阅窗口，第三方网关没有额度接口时显示中性提示。额度只用于显示；运行前的红点拦截只针对 Antigravity，不阻断 Codex / Claude。
@@ -134,8 +134,8 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 - **同步与后台任务都会出现在右侧分栏**：后台任务由 DSH core 登记（`delivery: parent`，名称为引擎前缀 + ASCII slug + 随机后缀）；同步任务启动成功后由本插件按 v3 `subagent/catalog` schema 补写一条 external 记录。
 - 图标与后台任务一致：运行中旋转，完成绿色 ✓，失败红色 ×，取消灰色斜线圆。终态保存在 `multi-subagent-outcomes.json`（最近 300 条），DSH 重启后仍能显示；`/runs` 同时返回 `runs`、`outcomes` 与诊断。
 - 行尾「终止」按钮双击确认（第一次变红，第二次才调用 `/api/dsh-multi-subagent/runs` 的 kill）；移开、失焦或 4 秒无操作取消确认。同步任务被手动终止时工具返回 `ok: false, kind: 'cancelled'`，卡片显示「已取消」。
-- **外部子代理只读查看器（A1）**：本插件的 external 条目在行尾提供「在右侧栏查看外部子代理会话」按钮（运行中同时保留「终止」）。点击后通过 DSH 公开的 `resources`、`sidebarRightTabs` 与 `sidebar.right.pane.tab` 扩展点，在原生右侧栏打开只读标签页；查看器按 `conversation_id` 聚合同一会话的多轮运行，展示每轮 prompt、回复、诊断、模型/权限/强度与归档过程日志，并提供「复制 conversation_id」「复制续接指令」「填入主输入框」（写入主会话草稿，由主模型用 `ext_subagent(conversation_id=...)` 续接，不在侧栏内直连 CLI）。运行中每 1.5 秒刷新。
-- 运行详情归档保存在 `multi-subagent-runs.json`（最近 300 条，按 `sid` 隔离；prompt/回复/过程日志脱敏并截断体积，事件最多 200 行）。`/runs` 的 outcomes 会透传 `conversationId` 供行尾按钮识别；旧 outcomes 无归档时查看器仍可显示基本元数据。查看器只读、不伪造本地 DSH Session、不改 DSH 安装文件。
+- **外部子代理只读查看器（A1）**：本插件的 external 条目在行尾提供「在右侧栏查看外部子代理会话」按钮（运行中同时保留「终止」）。点击后通过 DSH 公开的 `resources`、`sidebarRightTabs` 与 `sidebar.right.pane.tab` 扩展点，在原生右侧栏打开只读标签页；查看器按 `conversation_id` 聚合同一会话的多轮运行，展示每轮 prompt、回复、诊断、模型/权限/强度与归档过程日志，并提供「复制 conversation_id」「复制续接指令」「填入主输入框」（写入主会话草稿，由主模型用 `ext_subagent(conversation_id=...)` 续接，不在侧栏内直连 CLI）。运行中每 1.5 秒刷新，终态放慢到 8 秒，页面隐藏时暂停请求；填入前会检查输入框是否只读/阻塞、当前会话引擎是否一致，并避免重复追加同一续接指令。
+- 运行详情归档保存在 `multi-subagent-runs.json`（最近 300 条、整库约 400 万字符预算，按 `sid` 隔离并尽量保留每个会话至少 20 条；prompt/回复/过程日志先脱敏再截断，事件最多 200 行且保留头 20 + 尾 180 行）。读取失败或遇到更高版本文件时只做内存降级、不改写原文件；损坏文件在备份成功前绝不覆盖。`/runs` 的 outcomes 会透传 `conversationId` 并在缺失时由归档摘要补齐，供行尾按钮识别；旧 outcomes 无归档时查看器仍可显示基本元数据。查看器只读、不伪造本地 DSH Session、不改 DSH 安装文件。
 - 外部条目在 DSH 原生 projection 里仍是 `inactive`，DSH 原生整行点击仍不可用；本插件补充图标、终止/查看按钮、终态与右侧栏查看器，不改 DSH 安装文件（步骤头分类补丁除外，且仅 Windows 默认启用）。
 
 ## 子代理提问：ask_main_agent
@@ -149,7 +149,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 ## 调用倾向提示词
 
-面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 全部 / 自定义」。五档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`，全部档还提到 `ext_subagent_reply`），不会把 agy 规则写死到其他引擎。「全部」档除消息传递与后勤外把所有任务交给子代理，主模型只负责转达请求、补齐上下文与子代理需要的工具和信息。自定义档按原文注入；同一会话切引擎、改倾向会带「【规则更新】」重新注入，改模型/权限/刷新模型列表不重注。面板预览与注入正文来自同一份后端渲染结果（`GET /state` 的 `promptPresetsByEngine`）。
+面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 全部 / 自定义」。五档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`，全部档还提到 `ext_subagent_reply`），不会把 agy 规则写死到其他引擎。「全部」档除消息传递与后勤外把所有任务交给子代理，主模型只负责转达请求、补齐上下文与子代理需要的工具和信息。自定义档按原文注入，不再追加权限段落（由自定义提示词自行负责权限说明）；五档预设末尾会说明当前权限状态：`allow` 明确可写并覆盖旧的只读限制，`reject` 明确不可提权，`unspecified` 明确写操作必须显式传 `permission="allow"`。同一会话切引擎、改倾向或改权限会带「【规则更新】」重新注入，改模型/刷新模型列表不重注。面板预览展示的是预设正文，实际注入时会按当前权限追加上述状态段。
 
 「均衡」档（0.6.4 起）带省额度约束：独立评审/验收、无关问题或一句话确认传 `fresh=true`；同一子代理会话最多连续续接 3 轮；同一改动只验收一次，小改动由主模型自检；审计、实现、验证拆开做，prompt 限住要读的文件与输出长度；长报告写文件、只回 ≤300 字摘要；探活、连通性检查与单次确认不委派。
 
@@ -174,7 +174,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 | 设置 | `multi-subagent.json` | 新文件缺失时读 `antigravity-subagent.json`；首次写入新文件 |
 | 欢迎已读 | `multi-subagent-welcome.json` | 缺失时读旧文件；启动时复制 |
 | 终态记录 | `multi-subagent-outcomes.json` | 缺失时复制旧文件 |
-| 运行详情归档（查看器） | `multi-subagent-runs.json`（最近 300 条，含 prompt/回复/诊断/模型权限/过程日志，脱敏截断；损坏原文件在覆盖前备份为 `.corrupt-<timestamp>`） | 无（旧运行见 outcomes 基本元数据） |
+| 运行详情归档（查看器） | `multi-subagent-runs.json`（最近 300 条、约 400 万字符预算，含 prompt/回复/诊断/模型权限/过程日志，先脱敏再截断；损坏原文件在备份成功前不覆盖，备份名为 `.corrupt-<timestamp>`；高版本或读取失败时只内存降级） | 无（旧运行见 outcomes 基本元数据） |
 | 自检记录 | `multi-subagent-preflight.json` | 缺失时复制旧文件（脚本号已递增，会重检一次） |
 | shim 运行时 | `multi-subagent-runtime/` | 每次启动重新展开所需文件 |
 | 会话续接/多会话注册表 | `multi-subagent-sessions/<hash>.json`（每个「会话 + 引擎」一个文件，内含多条 `conversation` 记录与默认指针；`leases/` 为运行中租约） | 旧单会话 `{ sessionId, at }` 文件读取时无损视为一条 `legacy-<hash>` 记录；仅在新文件不存在时回退读 `antigravity-sessions.json` 对应键；文件存在但损坏、不可读或版本更高时明确报错、不覆盖原文件；整份删除写 `forgotten` 标记，不改写旧表 |

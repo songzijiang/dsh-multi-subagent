@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -48,6 +48,7 @@ import {
   normalizeSettings,
   readSessionOverride,
   resolveAgyExecutable,
+  saveSettings,
   writeSessionOverride,
 } from '../lib/settings.mjs'
 import { createStatusTool } from '../lib/status.mjs'
@@ -137,6 +138,14 @@ check('预设提示词按引擎渲染且保留工具名', () => {
   assert.ok(codexInfo.find((item) => item.id === 'balanced').description.includes('Codex'))
   assert.ok(PROMPT_PRESETS.find((item) => item.id === 'balanced').text.includes('Antigravity'))
   assert.equal(hintTextFor({ engine: 'codex', promptPreset: 'custom', customPrompt: '原始自定义规则' }), '原始自定义规则')
+  const customHint = hintTextFor({ engine: 'codex', promptPreset: 'custom', customPrompt: '原始自定义规则', permission: 'unspecified' })
+  assert.equal(customHint, '原始自定义规则', '自定义档必须按原文注入，不改写用户提示词')
+  const unspecifiedHint = hintTextFor({ engine: 'codex', promptPreset: 'balanced', permission: 'unspecified' })
+  assert.ok(unspecifiedHint.includes('permission="allow"'), 'unspecified 必须提示需写操作的调用显式传 allow')
+  assert.ok(hintTextFor({ engine: 'codex', permission: 'reject' }).includes('不能传 permission="allow"'), 'reject 应告知不可提权')
+  const allowHint = hintTextFor({ engine: 'codex', promptPreset: 'balanced', permission: 'allow' })
+  assert.ok(allowHint.includes('文件操作（allow）'), 'allow 必须正向覆盖此前只读禁令')
+  assert.ok(allowHint.includes('覆盖此前'), '切回 allow 应明确旧限制失效')
   const all = hintTextFor({ engine: 'codex', promptPreset: 'all' })
   assert.ok(all.includes('全部委派'), 'all 档缺少策略名')
   assert.ok(all.includes('ext_subagent_reply'), 'all 档缺少 ext_subagent_reply')
@@ -275,6 +284,9 @@ check('首次实际写入分类补丁后，客户端收到重启标志并明确�
 check('CLI 模型 ID 支持 [1M] 后缀，effort 允许 Codex 的 max/minimal', () => {
   assert.ok(isValidModelId('deepseek-flash[1M]'))
   assert.ok(isValidModelId('claude-opus-4-6[1m]'))
+  assert.ok(isValidModelId('anthropic/claude-sonnet-4.5'))
+  assert.ok(isValidModelId('us.anthropic.claude-3-7-sonnet-20250219-v1:0'))
+  assert.ok(isValidModelId('claude-sonnet-4-5@20250929'))
   assert.ok(!isValidModelId('bad model'))
   assert.ok(!isValidModelId('x;rm -rf'))
   assert.ok(isValidEngineEffort('codex', 'max'))
@@ -691,12 +703,26 @@ check('日志脱敏覆盖环境变量、Header/Cookie、URL token、裸密钥与
     ['sk-ant-api03-abcdefghijklmnopqrstuvwxyz', '****'],
     ['ghp_abcdefghijklmnopqrstuvwxyz0123456789', '****'],
     ['password = hunter2hunter2', 'password = ****'],
+    ['https://glpat-abcdefghijklmnopqrstuvwxyz@gitlab.com/x', 'https://****@gitlab.com/x'],
+    ['https://:glpat-abcdefghijklmnopqrstuvwxyz@example.com/org/repo.git', 'https://****@example.com/org/repo.git'],
+    ['https://api.example.com/v1/chat?key=9f8e7d6c5b4a3210&x=1', 'https://api.example.com/v1/chat?key=****&x=1'],
     [
       '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n-----END PRIVATE KEY-----',
       '[redacted private key]',
     ],
   ]
   for (const [input, expected] of cases) assert.equal(sanitize(input), expected)
+  assert.equal(
+    sanitize('Regarding authorization:\nThe middleware checks workspace ownership.'),
+    'Regarding authorization:\nThe middleware checks workspace ownership.',
+    '说明文字中的冒号换行不得把下一行正文当作凭据值抹掉',
+  )
+  assert.equal(sanitize('cli --token\nnext line'), 'cli --token\nnext line')
+  assert.equal(
+    sanitize('-----BEGIN PRIVATE KEY-----\nAAAA'.repeat(1)),
+    '[redacted private key]',
+    '缺少 END 行的截断 PEM 也必须整段折叠',
+  )
   const json = sanitize('{"api_key":"abc\\"defghij"}')
   assert.ok(json.includes('"api_key"'))
   assert.ok(!json.includes('defghij'))
@@ -735,6 +761,9 @@ check('设置文件损坏/不可读时 fail-closed，缺失文件才用新装默
     const broken = loadSettings()
     assert.equal(broken.enabled, false, '损坏文件不能静默开启')
     assert.equal(broken.permission, 'reject', '损坏文件不能保留文件操作权限')
+    saveSettings({ enabled: true })
+    assert.ok(readdirSync(dir).some((name) => name.startsWith('multi-subagent.json.corrupt-')), '覆盖损坏设置前必须备份原文件')
+    assert.equal(JSON.parse(readFileSync(join(dir, 'multi-subagent.json'), 'utf8')).enabled, true)
     writeFileSync(join(dir, 'multi-subagent.json'), '{"enabled":false,"permission":"reject"}', 'utf8')
     const saved = loadSettings()
     assert.equal(saved.enabled, false)
@@ -1352,6 +1381,14 @@ await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 p
     const tagged = await call(handlers[EVENTS_PATH], '/api/dsh-multi-subagent/events?sid=sess-a&callId=tag-a&limit=100')
     assert.deepEqual(tagged.body.events, ['10:01:00 [启动] A1', '10:01:02 [工具] A2', '10:01:04 [工具] A3'])
     assert.ok(!tagged.body.events.join('\n').includes('[run:'))
+    const afterFirst = readFileSync(logFile, 'utf8') + '10:01:05 [工具] A4 [run:aaaaaa]\n'
+    writeFileSync(logFile, afterFirst)
+    const incremental = await call(
+      handlers[EVENTS_PATH],
+      `/api/dsh-multi-subagent/events?sid=sess-a&callId=tag-a&limit=100&offset=${tagged.body.offset}`,
+    )
+    assert.deepEqual(incremental.body.events, ['10:01:05 [工具] A4'], '增量轮询只返回新增行且不得被回退重扫污染')
+    assert.equal(incremental.body.reset, false, '增量轮询不得触发 reset 全文重传')
     const unscoped = await call(handlers[EVENTS_PATH], '/api/dsh-multi-subagent/events?limit=100')
     assert.deepEqual(unscoped.body.events, [])
     assert.equal(unscoped.body.notReady, true)
@@ -1847,6 +1884,15 @@ await checkAsync('outcome store：持久化、损坏容错、首次终局锁定�
     assert.equal(store.get('a'), undefined, '超上限时淘汰最早的终局')
     assert.equal(store.list('s2').length, 2)
 
+    const floorFile = join(dir, 'floor.json')
+    const floorStore = createOutcomeStore({ file: floorFile, limit: 21 })
+    for (let i = 0; i < 30; i += 1) {
+      floorStore.finish('s1-' + i, 'done', { sid: 's1', title: 'S1', endedAt: i + 1 })
+    }
+    floorStore.finish('s2-0', 'done', { sid: 's2', title: 'S2', endedAt: 100 })
+    assert.equal(floorStore.size, 21)
+    assert.equal(floorStore.list('s2').length, 1, '单会话刷屏不得淘汰其他会话的全部摘要')
+
     const loaded = createOutcomeStore({ file })
     assert.equal(loaded.size, 3)
     assert.deepEqual(loaded.list('s1').map((entry) => entry.id), ['b'])
@@ -1857,6 +1903,13 @@ await checkAsync('outcome store：持久化、损坏容错、首次终局锁定�
     assert.equal(broken.size, 0, '损坏文件不应抛错或带入脏记录')
     assert.equal(broken.finish('x', 'canceled', { sid: 's' }), true)
     assert.ok(readFileSync(file, 'utf8').includes('"x"'))
+    assert.ok(readdirSync(dir).some((name) => name.startsWith('outcomes.json.corrupt-')), '覆盖损坏文件前必须备份')
+    const futureFile = join(dir, 'future-outcomes.json')
+    const futureBody = '{"version":9,"entries":[]}'
+    writeFileSync(futureFile, futureBody, 'utf8')
+    const futureStore = createOutcomeStore({ file: futureFile, log: { warn() {} } })
+    assert.equal(futureStore.finish('future-x', 'done', { sid: 's' }), true)
+    assert.equal(readFileSync(futureFile, 'utf8'), futureBody, '高版本 outcomes 不得被降级覆盖')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1886,12 +1939,38 @@ await checkAsync('createRuns：终态跨重启、手动终止立即记录且幂�
     assert.equal(runs.finish('kill-1', 'done'), false, '手动终止后晚到的 done 不能覆盖')
 
     runs.add(activation('clear-1'), 's1', 'call-3', { title: '卸载时仍在跑', engine: 'codex', mode: 'async' })
-    runs.clear()
+    await runs.clear()
     assert.equal(runs.listOutcomes('s1').find((entry) => entry.id === 'clear-1').status, 'canceled')
 
     const reloaded = createRuns({ warn() {}, info() {} })
     assert.deepEqual(reloaded.listOutcomes('s1').map((entry) => entry.id).sort(), ['clear-1', 'done-1', 'kill-1'])
     assert.equal(reloaded.listOutcomes('s1').find((entry) => entry.id === 'done-1').status, 'done')
+
+    let leaseReleased = 0
+    let leaseFinished = 0
+    let cancelledRun
+    runs.add(activation('lease-early'), 's1', 'call-lease', {
+      title: '启动期租约', engine: 'codex', mode: 'blocking', conversationId: 'conv-lease-early',
+      releaseConversationLease: () => { leaseReleased += 1 },
+      finishConversation: async (run) => {
+        leaseFinished += 1
+        cancelledRun = run
+        if (run) run.conversationId = ''
+      },
+      finishConversationSync: () => { leaseFinished += 1 },
+    })
+    assert.equal(typeof runs.get('lease-early').finishConversation, 'function', '绑定必须随 runs.add 立即生效')
+    assert.equal(runs.killById('lease-early', 's1').found, true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.ok(leaseFinished >= 1, '取消路径不得在回滚绑定前空跑')
+    assert.equal(cancelledRun && cancelledRun.id, 'lease-early', '清理闭包必须收到当前运行对象以清除失效会话 ID')
+    assert.equal(runs.archiveDetail({ sid: 's1', childId: 'lease-early' }).runs[0].conversationId, undefined)
+    assert.equal(runs.get('lease-early'), undefined)
+
+    const deleteOutcomes = join(dir, 'multi-subagent-outcomes.json')
+    rmSync(deleteOutcomes, { force: true })
+    const archiveMerged = createRuns({ warn() {}, info() {} })
+    assert.ok(archiveMerged.listOutcomes('s1').some((entry) => entry.id === 'done-1'), 'outcomes 丢失时仍由归档补齐查看入口')
     runs.add(activation('perm-1'), 's1', 'call-perm', {
       title: '权限继承',
       engine: 'codex',
@@ -2026,17 +2105,43 @@ await checkAsync('createRuns：终态跨重启、手动终止立即记录且幂�
       assert.ok(evEvents.some((line) => line.includes('ours')), '归档应包含本次运行的事件')
       assert.ok(evEvents.every((line) => !line.includes('other-task')), '归档不得混入其他 runTag 的事件')
       assert.equal(evDetail.runs[0].eventsTruncated, false, '从非零运行起点读取不应误报截断')
+
+      // 模拟滚动后旧 offset 仍小于新文件长度（size 判据失效）：必须按 runTag 回退全文件扫描。
+      const rotatedOffset = Buffer.byteLength('10:00:00 [启动] old [run:eeeeee]\n' + 'x'.repeat(128) + '\n')
+      const oursStart = '10:00:01 [启动] ours-rot [run:dddddd]\n'
+      runs.add(activation('ev-rot'), 's1', 'call-ev-rot', {
+        title: '滚动归档', engine: 'codex', mode: 'blocking', conversationId: 'conv-ev-rot',
+        permission: 'reject', prompt: '滚动任务', runTag: 'dddddd', liveOffset: rotatedOffset,
+      })
+      writeFileSync(
+        process.env.MULTI_SUBAGENT_LIVE_LOG,
+        oursStart + 'y'.repeat(rotatedOffset + 64) + '\n10:00:02 [退出] code=0 [run:dddddd]\n',
+        'utf8',
+      )
+      assert.equal(runs.finish('ev-rot', 'done', { reply: '完成' }), true)
+      const rotDetail = runs.archiveDetail({ sid: 's1', childId: 'ev-rot' })
+      const rotEvents = rotDetail.runs[0].events || []
+      assert.ok(rotEvents.some((line) => line.includes('ours-rot')), '滚动后应找回被前移的启动行')
+      assert.ok(rotEvents.some((line) => line.includes('[退出]')), '滚动后应包含退出行')
+      assert.equal(rotDetail.runs[0].eventsTruncated, false, '找回启动行后不得误报截断')
     } finally {
       if (savedLiveEnv === undefined) delete process.env.MULTI_SUBAGENT_LIVE_LOG
       else process.env.MULTI_SUBAGENT_LIVE_LOG = savedLiveEnv
     }
+
+    assert.equal(runs.finish('start-failed-test', 'failed', {
+      sid: 's1', title: '启动失败', engine: 'codex', mode: 'blocking',
+      conversationId: 'conv-start-fail', archiveOnly: true,
+    }), true)
+    assert.ok(!runs.listOutcomes('s1').some((entry) => entry.id === 'start-failed-test'), 'archiveOnly 记录不得泄漏进 outcomes')
+    assert.ok(runs.archiveDetail({ sid: 's1', childId: 'start-failed-test' }), 'archiveOnly 记录仍可供归档查看器使用')
 
     // 卸载清理：clear() 里通过 recordCanceled 写归档。
     runs.add(activation('clear-arch'), 's1', 'call-clear', {
       title: '卸载归档', engine: 'codex', mode: 'blocking', conversationId: 'conv-clear',
       permission: 'allow', prompt: '卸载前任务', model: 'gpt-5-codex',
     })
-    runs.clear()
+    await runs.clear()
     const cleared = runs.archiveDetail({ sid: 's1', childId: 'clear-arch' })
     assert.ok(cleared, 'clear() 后应可查归档')
     assert.equal(cleared.runs[0].status, 'canceled')
@@ -2214,6 +2319,8 @@ await checkAsync('shim-cli 真实运行：启动假 CLI 后在 [启动] 之后�
         resolve()
       })
     })
+    const afterExit = readLiveTail(liveFile, 50).events
+    assert.ok(afterExit.some((line) => /\[退出\]/.test(line)), 'shim 退出前必须刷出 [退出] 行，不能被子进程回收抢杀')
   } finally {
     try { shim?.kill('SIGKILL') } catch { /* ignore */ }
     if (fakePid > 0) {

@@ -23,6 +23,14 @@ async function check(name, body) {
 
 let hooks = []
 let hookIndex = 0
+let pendingEffects = []
+function depsChanged(prev, next) {
+  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) return true
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true
+  }
+  return false
+}
 const React = {
   createElement(type, props) {
     const children = Array.prototype.slice.call(arguments, 2).flat(Infinity)
@@ -34,7 +42,13 @@ const React = {
     const setState = (value) => { hooks[index] = typeof value === 'function' ? value(hooks[index]) : value }
     return [hooks[index], setState]
   },
-  useEffect() { hookIndex += 1 },
+  useEffect(fn, deps) {
+    const index = hookIndex++
+    const prev = hooks[index]
+    if (!prev || !deps || !prev.__effect || depsChanged(prev.deps, deps)) {
+      pendingEffects.push({ index, fn, deps: deps ? [...deps] : undefined, prev: prev && prev.__effect ? prev : undefined })
+    }
+  },
   useRef(initial) {
     const index = hookIndex++
     if (!(index in hooks)) hooks[index] = { current: initial }
@@ -44,9 +58,39 @@ const React = {
   useMemo(fn) { return fn() },
   Fragment: 'Fragment',
 }
+function flushEffects() {
+  let guard = 0
+  while (pendingEffects.length > 0 && guard < 100) {
+    guard += 1
+    const item = pendingEffects.shift()
+    if (item.prev && typeof item.prev.cleanup === 'function') {
+      try { item.prev.cleanup() } catch { /* ignore */ }
+    }
+    const cleanup = item.fn()
+    hooks[item.index] = { __effect: true, deps: item.deps, cleanup }
+  }
+}
+function cleanupAllEffects() {
+  for (const item of hooks) {
+    if (item && item.__effect && typeof item.cleanup === 'function') {
+      try { item.cleanup() } catch { /* ignore */ }
+      item.cleanup = undefined
+    }
+  }
+  pendingEffects = []
+}
+function resetRender() {
+  cleanupAllEffects()
+  hooks = []
+  hookIndex = 0
+  pendingEffects = []
+}
 function render(Component, props) {
   hookIndex = 0
-  return Component(props)
+  pendingEffects = []
+  const tree = Component(props)
+  flushEffects()
+  return tree
 }
 function collect(node, visit) {
   if (node === null || node === undefined || node === false) return
@@ -107,12 +151,19 @@ const liveOutcomes = [
 
 const savedWindow = globalThis.window
 const savedFetch = globalThis.fetch
+const savedDocument = globalThis.document
+const savedMutationObserver = globalThis.MutationObserver
 let definition
 const resourceProviders = []
 const tabDefinitions = []
 const registrations = []
 let draftCalls = []
 let focused = false
+let stateEngine = 'antigravity'
+let draftInputBlocked = false
+let draftInputText = ''
+const observers = []
+const effectCleanups = []
 const binding = { sessionId: 'sid-1', ctx: {} }
 const openedResources = []
 const sidebarRight = {
@@ -130,9 +181,16 @@ const conversation = {
   input: {
     requestDraftInitialization(target, options) {
       draftCalls.push({ target, options })
+      draftInputText = (draftInputText ? draftInputText + '\n\n' : '') + String(options.prompt ?? '')
       return 'applied'
     },
-    for() { return { focus() { focused = true } } },
+    for() {
+      return {
+        focus() { focused = true },
+        canInsertReferences() { return !draftInputBlocked },
+        state: { getSnapshot: () => ({ draft: draftInputText }) },
+      }
+    },
   },
 }
 const ctx = {
@@ -145,7 +203,11 @@ const ctx = {
     return undefined
   },
   inject(_deps, callback) { return callback(ctx) },
-  effect(callback) { return callback() },
+  effect(callback) {
+    const cleanup = callback()
+    if (typeof cleanup === 'function') effectCleanups.push(cleanup)
+    return cleanup
+  },
   slots: {
     inject(_name, callback) { return callback() },
     register(options, Component) { registrations.push({ options, Component }); return () => {} },
@@ -153,6 +215,20 @@ const ctx = {
 }
 
 globalThis.window = { __ModuleLoader__: { load(value) { definition = value } } }
+globalThis.document = {
+  body: {},
+  visibilityState: 'visible',
+  addEventListener() {},
+  removeEventListener() {},
+  querySelectorAll() { return [] },
+  createTreeWalker() { return { nextNode: () => null } },
+}
+globalThis.MutationObserver = class MutationObserver {
+  constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this) }
+  observe() {}
+  disconnect() { this.disconnected = true }
+  takeRecords() { return [] }
+}
 globalThis.fetch = async (url) => {
   const target = String(url)
   if (target.startsWith('/api/dsh-multi-subagent/runs')) {
@@ -160,6 +236,9 @@ globalThis.fetch = async (url) => {
   }
   if (target.startsWith('/api/dsh-multi-subagent/archive')) {
     return { ok: true, status: 200, json: async () => ({ ok: true, sid: 'sid-1', childId: 'child-1', conversationId: 'conv-1', runs: [sampleRun] }) }
+  }
+  if (target.startsWith('/api/dsh-multi-subagent/state')) {
+    return { ok: true, status: 200, json: async () => ({ ok: true, session: { engine: stateEngine }, global: { engine: stateEngine } }) }
   }
   return { ok: false, status: 404, json: async () => ({ ok: false, error: 'unexpected-url' }) }
 }
@@ -198,7 +277,7 @@ try {
     assert.equal(badFrame.value.error.code, 'invalid-address')
   })
 
-  await check('查看器渲染归档、标题与“填入主输入框”', () => {
+  await check('查看器渲染归档、标题与“填入主输入框”', async () => {
     const viewer = registrations.find((item) => item.options.name === 'sidebar.right.pane.tab' && item.options.key === 'dsh-multi-subagent.extsubagent')
     assert.ok(viewer)
     const title = registrations.find((item) => item.options.name === 'sidebar.right.pane.tab.title' && item.options.key === 'dsh-multi-subagent.extsubagent')
@@ -208,7 +287,7 @@ try {
     const resource = { status: 'live', value: { childId: 'child-1', sid: 'sid-1', conversationId: 'conv-1', runs: [sampleRun] }, failure: undefined }
     const titleTree = title.Component({ useTabInfo: () => tabInfo, useResource: () => resource })
     assert.equal(textOf(titleTree), '归档查看测试')
-    hooks = []
+    resetRender()
     const props = { sessionId: 'sid-1', useTabInfo: () => tabInfo, useResource: () => resource }
     let tree = render(viewer.Component, props)
     const text = textOf(tree)
@@ -220,7 +299,8 @@ try {
     assert.ok(text.includes('[退出] code=0'), '过程日志应渲染')
     const fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
     assert.ok(fill, '应存在填入主输入框按钮')
-    fill.props.onClick()
+    draftInputText = ''
+    await fill.props.onClick()
     tree = render(viewer.Component, props)
     assert.equal(draftCalls.length, 1)
     assert.equal(draftCalls[0].target, binding)
@@ -233,7 +313,7 @@ try {
   await check('归档失败帧在查看器中展示错误而非崩溃', () => {
     const viewer = registrations.find((item) => item.options.name === 'sidebar.right.pane.tab' && item.options.key === 'dsh-multi-subagent.extsubagent')
     assert.ok(viewer)
-    hooks = []
+    resetRender()
     const contentId = 'dsh-resource://extsubagent/run/missing?sid=sid-1'
     const tree = render(viewer.Component, {
       sessionId: 'sid-1',
@@ -246,7 +326,7 @@ try {
   const renderAction = (itemId, sessionId = 'sid-1') => {
     const reg = registrations.find((item) => item.options.name === 'conversation.session.panel.activity.item.actions')
     assert.ok(reg, '应注册行尾动作组件')
-    hooks = []
+    resetRender()
     return render(reg.Component, { itemId, sessionId, dismissOverlay() {} })
   }
   const propNode = (tree, name) => findNode(tree, (node) => node && node.props && Object.prototype.hasOwnProperty.call(node.props, name))
@@ -260,7 +340,7 @@ try {
     viewer.props.onClick({ preventDefault() {}, stopPropagation() {} })
     assert.equal(openedResources[0].address, 'dsh-resource://extsubagent/run/run-active?sid=sid-1')
     assert.equal(openedResources[0].options.kind, 'dsh-multi-subagent-extsubagent')
-    assert.equal(openedResources[0].options.preferNewPane, true)
+    assert.notEqual(openedResources[0].options.preferNewPane, true, '查看器应在当前侧栏面板打开，不因重复点击拆出新 pane（P2-6）')
 
     openedResources.length = 0
     tree = renderAction('out-done', 'sid-1')
@@ -299,30 +379,30 @@ try {
     assert.equal(openedResources[0].address, 'dsh-resource://subagentchat/session/local-1?parent=sid-1&mode=continuable')
   })
 
-  await check('查看器跨子会话不把续接草稿填入错误主会话', () => {
+  await check('查看器跨子会话不把续接草稿填入错误主会话', async () => {
     const viewer = registrations.find((item) => item.options.name === 'sidebar.right.pane.tab' && item.options.key === 'dsh-multi-subagent.extsubagent')
     const childRun = { ...sampleRun, id: 'child-2', sid: 'sid-child', conversationId: 'conv-child', title: '子会话任务' }
     const contentId = 'dsh-resource://extsubagent/run/child-2?sid=sid-child'
     const resource = { status: 'live', value: { sid: 'sid-child', childId: 'child-2', conversationId: 'conv-child', runs: [childRun] }, failure: undefined }
-    hooks = []
+    resetRender()
     draftCalls = []
     focused = false
     const props = { sessionId: 'sid-1', useTabInfo: () => ({ tab: { contentId } }), useResource: () => resource }
     let tree = render(viewer.Component, props)
     const fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
     assert.ok(fill)
-    fill.props.onClick()
+    await fill.props.onClick()
     tree = render(viewer.Component, props)
     assert.equal(draftCalls.length, 0, '不得把子会话草稿填入父会话输入框')
     assert.equal(focused, false)
-    assert.ok(textOf(tree).includes('子代理会话'))
+    assert.ok(textOf(tree).includes('另一个会话'))
   })
 
   await check('剪贴板失败时显示复制失败反馈', async () => {
     const viewer = registrations.find((item) => item.options.name === 'sidebar.right.pane.tab' && item.options.key === 'dsh-multi-subagent.extsubagent')
     const contentId = 'dsh-resource://extsubagent/run/child-1?sid=sid-1'
     const resource = { status: 'live', value: { sid: 'sid-1', childId: 'child-1', conversationId: 'conv-1', runs: [sampleRun] }, failure: undefined }
-    hooks = []
+    resetRender()
     const props = { sessionId: 'sid-1', useTabInfo: () => ({ tab: { contentId } }), useResource: () => resource }
     let tree = render(viewer.Component, props)
     const copyButton = findNode(tree, (node) => node && node.type === 'button' && textOf(node).includes('复制 ID'))
@@ -343,11 +423,91 @@ try {
     assert.ok(client.includes('tokens.codeBg'))
   })
 
+  const viewerRegistration = () => registrations.find((item) => item.options.name === 'sidebar.right.pane.tab' && item.options.key === 'dsh-multi-subagent.extsubagent')
+  const viewerProps = (resource) => ({
+    sessionId: 'sid-1',
+    useTabInfo: () => ({ tab: { contentId: 'dsh-resource://extsubagent/run/child-1?sid=sid-1' } }),
+    useResource: () => resource,
+  })
+  const sampleResource = () => ({ status: 'live', value: { sid: 'sid-1', childId: 'child-1', conversationId: 'conv-1', runs: [sampleRun] }, failure: undefined })
+
+  await check('只读/阻塞输入框不写入草稿并提示复制', async () => {
+    const viewer = viewerRegistration()
+    resetRender()
+    draftCalls = []
+    draftInputText = ''
+    focused = false
+    draftInputBlocked = true
+    const props = viewerProps(sampleResource())
+    let tree = render(viewer.Component, props)
+    const fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
+    await fill.props.onClick()
+    tree = render(viewer.Component, props)
+    assert.equal(draftCalls.length, 0)
+    assert.equal(focused, false)
+    assert.ok(textOf(tree).includes('只读或正被阻塞'))
+    draftInputBlocked = false
+  })
+
+  await check('当前会话引擎与 conversation 所属引擎不一致时不填入', async () => {
+    const viewer = viewerRegistration()
+    resetRender()
+    draftCalls = []
+    draftInputText = ''
+    focused = false
+    stateEngine = 'codex'
+    const props = viewerProps(sampleResource())
+    let tree = render(viewer.Component, props)
+    const fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
+    await fill.props.onClick()
+    tree = render(viewer.Component, props)
+    assert.equal(draftCalls.length, 0)
+    assert.ok(textOf(tree).includes('当前会话引擎'))
+    stateEngine = 'antigravity'
+  })
+
+  await check('连续点击填入不重复追加同一续接指令', async () => {
+    const viewer = viewerRegistration()
+    resetRender()
+    draftCalls = []
+    draftInputText = ''
+    focused = false
+    const props = viewerProps(sampleResource())
+    let tree = render(viewer.Component, props)
+    let fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
+    await fill.props.onClick()
+    tree = render(viewer.Component, props)
+    fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
+    await fill.props.onClick()
+    tree = render(viewer.Component, props)
+    assert.equal(draftCalls.length, 1)
+    assert.ok(textOf(tree).includes('未重复追加'))
+    draftInputText = ''
+    tree = render(viewer.Component, props)
+    fill = findNode(tree, (node) => node && node.props && node.props['data-subagent-fill-draft'] === '')
+    await fill.props.onClick()
+    tree = render(viewer.Component, props)
+    assert.equal(draftCalls.length, 2, '发送/清空草稿后同一标签页必须能再次填入')
+  })
+
+  await check('插件卸载时断开状态标题观察器', () => {
+    assert.ok(observers.length >= 1, 'apply 应安装观察器')
+    const cleanup = effectCleanups[0]
+    assert.equal(typeof cleanup, 'function')
+    cleanup()
+    assert.equal(observers[0].disconnected, true)
+    assert.equal(globalThis.window.__dshSubagentStatusTitlePolish, false)
+  })
+
 } finally {
   if (savedWindow === undefined) delete globalThis.window
   else globalThis.window = savedWindow
   if (savedFetch === undefined) delete globalThis.fetch
   else globalThis.fetch = savedFetch
+  if (savedDocument === undefined) delete globalThis.document
+  else globalThis.document = savedDocument
+  if (savedMutationObserver === undefined) delete globalThis.MutationObserver
+  else globalThis.MutationObserver = savedMutationObserver
 }
 if (failures > 0) {
   console.log('失败 ' + failures + ' 项')

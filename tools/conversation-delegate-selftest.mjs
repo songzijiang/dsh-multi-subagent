@@ -977,7 +977,7 @@ await check('runs.dispose/clear 先完成会话清理再锁定终态', async () 
   let syncCleaned = false
   run2.finishConversation = async () => { run2.conversationId = ''; return true }
   run2.finishConversationSync = () => { run2.conversationId = ''; syncCleaned = true; return true }
-  runs.clear()
+  await runs.clear()
   assert.equal(syncCleaned, true, 'clear 必须先执行同步清理')
   found = runs.listOutcomes(sid).find((entry) => entry.id === id2)
   assert.ok(found, 'clear 应写入终态')
