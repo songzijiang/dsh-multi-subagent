@@ -23,9 +23,10 @@ import { createSubagentTools } from './lib/delegate.mjs'
 import { cleanupRunDiagnostics } from './lib/diagnostics.mjs'
 import { createDisclosure } from './lib/gate.mjs'
 import { ASK_MCP_PATH, CONVERSATIONS_TOOL_NAME, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
-import { sanitize } from './lib/live-log.mjs'
+import { filterEventsByRunTag, readLiveTail, sanitize, stripRunTag } from './lib/live-log.mjs'
 import { mountWebServerRoutes } from './lib/http-utils.mjs'
 import { createOutcomeStore } from './lib/outcomes.mjs'
+import { createRunArchive, RUN_EVENT_HEAD_LINES, RUN_EVENT_LINES_MAX } from './lib/run-archive.mjs'
 import { createPreflight, RUNTIME_FILES } from './lib/preflight.mjs'
 import { setCliQuotaLogger } from './lib/cli-quota.mjs'
 import { setModelLogger } from './lib/cli-models.mjs'
@@ -42,6 +43,7 @@ import {
   isValidModelId,
   isValidPermissionSetting,
   isValidPromptPreset,
+  liveLogPath,
   loadSettings,
   messageOf,
   normalizeCustomPrompt,
@@ -190,7 +192,7 @@ export function createStore(log, onUpdate) {
  * 运行中的 activation 表：手动终止入口，DSH 卸载时统一清理。
  * killed 集合独立于 map，避免 dispose 已删除条目后 settle 回调误判为普通失败。
  */
-export function createRuns(log) {
+export function createRuns(log, options = {}) {
   const runs = new Map()
   const pending = new Map()
   const killed = new Set()
@@ -209,9 +211,98 @@ export function createRuns(log) {
     outcomeFile = undefined
   }
   const outcomes = createOutcomeStore({ file: outcomeFile, log })
+  let archiveFile
+  try {
+    archiveFile = join(stateDir(), 'multi-subagent-runs.json')
+  } catch {
+    archiveFile = undefined
+  }
+  const archive = options.archive ?? createRunArchive({ file: archiveFile, log })
+
+  /** 读取一次运行在实时日志中的过程事件：先按 runTag 过滤，再保留头尾窗口。 */
+  const captureRunEventData = (run) => {
+    const runTag = typeof run?.runTag === 'string' ? run.runTag : ''
+    const start = Number(run?.liveOffset)
+    if (runTag === '' || !Number.isFinite(start) || start < 0) return { events: [], eventsTruncated: false }
+    try {
+      const scoped = readLiveTail(liveLogPath(), 5000, { maxBytes: 2 * 1024 * 1024, offset: start })
+      const filtered = filterEventsByRunTag(scoped.events, runTag).map(stripRunTag)
+      // readLiveTail 的 truncated 把「从非零 offset 读取」也算作截断；这里只认真正回退/reset、
+      // 达到读取上限或过滤后超出归档行数上限的情况。
+      const eventsTruncated = scoped.reset === true || scoped.events.length >= 5000 || filtered.length > RUN_EVENT_LINES_MAX
+      const events = filtered.length > RUN_EVENT_LINES_MAX
+        ? [...filtered.slice(0, RUN_EVENT_HEAD_LINES), ...filtered.slice(-(RUN_EVENT_LINES_MAX - RUN_EVENT_HEAD_LINES))]
+        : filtered
+      return { events, eventsTruncated }
+    } catch {
+      return { events: [], eventsTruncated: false }
+    }
+  }
+  const captureRunEvents = (run) => captureRunEventData(run).events
+
+  const legacyDetail = (entry) => ({
+    ...entry,
+    permission: '',
+    model: '',
+    effort: '',
+    prompt: '',
+    reply: '',
+    startedAt: 0,
+    endedAt: Number.isFinite(entry.endedAt) ? entry.endedAt : 0,
+    events: [],
+    eventsTruncated: false,
+  })
+  const runSortTime = (run) => (Number(run?.startedAt) > 0 ? Number(run.startedAt) : Number(run?.endedAt) || 0)
+
+  const activeRunDetail = (run) => {
+    const eventData = captureRunEventData(run)
+    return {
+    id: run.id,
+    sid: run.sid,
+    status: 'running',
+    title: run.title,
+    name: run.name,
+    engine: run.engine,
+    mode: run.mode,
+    ...(typeof run.conversationId === 'string' && run.conversationId !== '' ? { conversationId: run.conversationId } : {}),
+    permission: run.permission === 'allow' ? 'allow' : run.permission === 'reject' ? 'reject' : '',
+    model: typeof run.model === 'string' ? run.model : '',
+    effort: typeof run.effort === 'string' ? run.effort : '',
+    prompt: typeof run.prompt === 'string' ? Array.from(sanitize(run.prompt).trim()).slice(0, 8000).join('') : '',
+    reply: '',
+    startedAt: Number.isFinite(run.startedAt) ? run.startedAt : 0,
+    endedAt: 0,
+    events: eventData.events,
+    eventsTruncated: eventData.eventsTruncated,
+    }
+  }
 
   const recordCanceled = (run) => {
     if (!run || typeof run.id !== 'string' || run.id === '') return
+    try {
+      const eventData = captureRunEventData(run)
+      archive.record({
+        id: run.id,
+        sid: run.sid,
+        status: 'canceled',
+        title: run.title,
+        name: run.name,
+        engine: run.engine,
+        mode: run.mode,
+        conversationId: typeof run.conversationId === 'string' ? run.conversationId : '',
+        permission: typeof run.permission === 'string' ? run.permission : '',
+        model: typeof run.model === 'string' ? run.model : '',
+        effort: typeof run.effort === 'string' ? run.effort : '',
+        prompt: typeof run.prompt === 'string' ? run.prompt : '',
+        reply: typeof run.lastReply === 'string' ? run.lastReply : '',
+        startedAt: Number.isFinite(run.startedAt) ? run.startedAt : 0,
+        endedAt: Date.now(),
+        events: eventData.events,
+        eventsTruncated: eventData.eventsTruncated,
+      })
+    } catch (error) {
+      log?.warn?.(`写入已终止运行归档失败（忽略）：${sanitize(messageOf(error))}`)
+    }
     outcomes.finish(run.id, 'canceled', {
       sid: run.sid,
       title: run.title,
@@ -337,6 +428,9 @@ export function createRuns(log) {
             ? meta.conversationId
             : '',
         permission: meta?.permission === 'allow' ? 'allow' : 'reject',
+        prompt: typeof meta?.prompt === 'string' ? meta.prompt : '',
+        model: typeof meta?.model === 'string' ? meta.model : '',
+        effort: typeof meta?.effort === 'string' ? meta.effort : '',
       })
       return id
     },
@@ -395,20 +489,60 @@ export function createRuns(log) {
       if (typeof id !== 'string' || id === '') return false
       const run = runs.get(id)
       const source = run ?? {}
+      const sid = typeof meta.sid === 'string' ? meta.sid : source.sid
+      const conversationId =
+        typeof meta.conversationId === 'string'
+          ? meta.conversationId
+          : typeof source.conversationId === 'string'
+            ? source.conversationId
+            : ''
       const accepted = outcomes.finish(id, status, {
-        sid: typeof meta.sid === 'string' ? meta.sid : source.sid,
+        sid,
         title: typeof meta.title === 'string' ? meta.title : source.title,
         name: typeof meta.name === 'string' ? meta.name : source.name,
         engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
         mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
-        conversationId:
-          typeof meta.conversationId === 'string'
-            ? meta.conversationId
-            : typeof source.conversationId === 'string'
-              ? source.conversationId
-              : '',
+        conversationId,
         ...(meta.diagnosis && typeof meta.diagnosis === 'object' ? { diagnosis: meta.diagnosis } : {}),
       })
+      try {
+          const eventSource = {
+            ...source,
+            ...(typeof meta.runTag === 'string' && meta.runTag !== '' ? { runTag: meta.runTag } : {}),
+            ...(Number.isFinite(meta.liveOffset) && meta.liveOffset >= 0 ? { liveOffset: meta.liveOffset } : {}),
+          }
+          const captured = Array.isArray(meta.events)
+            ? { events: meta.events, eventsTruncated: meta.eventsTruncated === true }
+            : captureRunEventData(eventSource)
+          archive.record({
+            id,
+            sid,
+            status,
+            title: typeof meta.title === 'string' ? meta.title : source.title,
+            name: typeof meta.name === 'string' ? meta.name : source.name,
+            engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
+            mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
+            conversationId,
+            permission:
+              typeof meta.permission === 'string'
+                ? meta.permission
+                : typeof source.permission === 'string'
+                  ? source.permission
+                  : '',
+            model: typeof meta.model === 'string' ? meta.model : typeof source.model === 'string' ? source.model : '',
+            effort: typeof meta.effort === 'string' ? meta.effort : typeof source.effort === 'string' ? source.effort : '',
+            prompt: typeof meta.prompt === 'string' ? meta.prompt : typeof source.prompt === 'string' ? source.prompt : '',
+            reply: typeof meta.reply === 'string' ? meta.reply : typeof source.lastReply === 'string' ? source.lastReply : '',
+            diagnosis: meta.diagnosis && typeof meta.diagnosis === 'object' ? meta.diagnosis : source.diagnosis,
+            startedAt:
+              Number.isFinite(source.startedAt) ? source.startedAt : Number.isFinite(meta.startedAt) ? meta.startedAt : 0,
+            endedAt: Date.now(),
+            events: captured.events,
+            eventsTruncated: captured.eventsTruncated,
+          })
+      } catch (error) {
+          log?.warn?.(`写入外部子代理运行归档失败（忽略）：${sanitize(messageOf(error))}`)
+      }
       if (run !== undefined) {
         remember(run)
         runs.delete(id)
@@ -417,6 +551,34 @@ export function createRuns(log) {
     },
     listOutcomes(sid = '') {
       return outcomes.list(sid)
+    },
+    /** 查看器接口：按 childId 定位运行并聚合同一 conversation_id 的归档/活跃运行。 */
+    archiveDetail({ sid, childId } = {}) {
+      if (typeof sid !== 'string' || sid === '' || typeof childId !== 'string' || childId === '') return undefined
+      const active = runs.get(childId)
+      const activeEntry = active !== undefined && active.sid === sid ? activeRunDetail(active) : undefined
+      const archived = archive.get(childId, sid)
+      const legacyOutcome = archived === undefined && activeEntry === undefined ? outcomes.get(childId) : undefined
+      const legacy = legacyOutcome !== undefined && legacyOutcome.sid === sid ? legacyDetail(legacyOutcome) : undefined
+      const base = archived ?? activeEntry ?? legacy
+      if (base === undefined) return undefined
+      const conversationId = typeof base.conversationId === 'string' ? base.conversationId : ''
+      const byId = new Map()
+      if (conversationId !== '') {
+        for (const item of archive.list({ sid, conversationId })) byId.set(item.id, item)
+        for (const item of runs.values()) {
+          if (item.sid === sid && item.conversationId === conversationId) byId.set(item.id, activeRunDetail(item))
+        }
+        for (const item of outcomes.list(sid)) {
+          if (!item || typeof item.id !== 'string' || item.id === '') continue
+          if (item.conversationId === conversationId && !byId.has(item.id)) byId.set(item.id, legacyDetail(item))
+        }
+      }
+      if (!byId.has(base.id)) byId.set(base.id, base)
+      const detailRuns = [...byId.values()].sort(
+        (a, b) => runSortTime(a) - runSortTime(b) || (Number(a.endedAt) || 0) - (Number(b.endedAt) || 0),
+      )
+      return { sid, conversationId, runs: detailRuns }
     },
     consumeKilled(id) {
       if (typeof id !== 'string' || !killed.has(id)) return false

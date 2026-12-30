@@ -134,7 +134,9 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 - **同步与后台任务都会出现在右侧分栏**：后台任务由 DSH core 登记（`delivery: parent`，名称为引擎前缀 + ASCII slug + 随机后缀）；同步任务启动成功后由本插件按 v3 `subagent/catalog` schema 补写一条 external 记录。
 - 图标与后台任务一致：运行中旋转，完成绿色 ✓，失败红色 ×，取消灰色斜线圆。终态保存在 `multi-subagent-outcomes.json`（最近 300 条），DSH 重启后仍能显示；`/runs` 同时返回 `runs`、`outcomes` 与诊断。
 - 行尾「终止」按钮双击确认（第一次变红，第二次才调用 `/api/dsh-multi-subagent/runs` 的 kill）；移开、失焦或 4 秒无操作取消确认。同步任务被手动终止时工具返回 `ok: false, kind: 'cancelled'`，卡片显示「已取消」。
-- 外部条目在 DSH 原生 projection 里仍是 `inactive`；本插件只补充图标、终止按钮与终态，不改 DSH 安装文件（步骤头分类补丁除外，且仅 Windows 默认启用）。
+- **外部子代理只读查看器（A1）**：本插件的 external 条目在行尾提供「在右侧栏查看外部子代理会话」按钮（运行中同时保留「终止」）。点击后通过 DSH 公开的 `resources`、`sidebarRightTabs` 与 `sidebar.right.pane.tab` 扩展点，在原生右侧栏打开只读标签页；查看器按 `conversation_id` 聚合同一会话的多轮运行，展示每轮 prompt、回复、诊断、模型/权限/强度与归档过程日志，并提供「复制 conversation_id」「复制续接指令」「填入主输入框」（写入主会话草稿，由主模型用 `ext_subagent(conversation_id=...)` 续接，不在侧栏内直连 CLI）。运行中每 1.5 秒刷新。
+- 运行详情归档保存在 `multi-subagent-runs.json`（最近 300 条，按 `sid` 隔离；prompt/回复/过程日志脱敏并截断体积，事件最多 200 行）。`/runs` 的 outcomes 会透传 `conversationId` 供行尾按钮识别；旧 outcomes 无归档时查看器仍可显示基本元数据。查看器只读、不伪造本地 DSH Session、不改 DSH 安装文件。
+- 外部条目在 DSH 原生 projection 里仍是 `inactive`，DSH 原生整行点击仍不可用；本插件补充图标、终止/查看按钮、终态与右侧栏查看器，不改 DSH 安装文件（步骤头分类补丁除外，且仅 Windows 默认启用）。
 
 ## 子代理提问：ask_main_agent
 
@@ -172,6 +174,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 | 设置 | `multi-subagent.json` | 新文件缺失时读 `antigravity-subagent.json`；首次写入新文件 |
 | 欢迎已读 | `multi-subagent-welcome.json` | 缺失时读旧文件；启动时复制 |
 | 终态记录 | `multi-subagent-outcomes.json` | 缺失时复制旧文件 |
+| 运行详情归档（查看器） | `multi-subagent-runs.json`（最近 300 条，含 prompt/回复/诊断/模型权限/过程日志，脱敏截断；损坏原文件在覆盖前备份为 `.corrupt-<timestamp>`） | 无（旧运行见 outcomes 基本元数据） |
 | 自检记录 | `multi-subagent-preflight.json` | 缺失时复制旧文件（脚本号已递增，会重检一次） |
 | shim 运行时 | `multi-subagent-runtime/` | 每次启动重新展开所需文件 |
 | 会话续接/多会话注册表 | `multi-subagent-sessions/<hash>.json`（每个「会话 + 引擎」一个文件，内含多条 `conversation` 记录与默认指针；`leases/` 为运行中租约） | 旧单会话 `{ sessionId, at }` 文件读取时无损视为一条 `legacy-<hash>` 记录；仅在新文件不存在时回退读 `antigravity-sessions.json` 对应键；文件存在但损坏、不可读或版本更高时明确报错、不覆盖原文件；整份删除写 `forgotten` 标记，不改写旧表 |
@@ -186,7 +189,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 **脱敏**：实时日志、ACP 日志、诊断证据、工具错误回传都会脱敏：环境变量式键名（`DEEPSEEK_API_KEY=`、`ANTHROPIC_AUTH_TOKEN=` 等）、Authorization/Cookie、URL 凭据与 query token、常见裸密钥（`sk-`、`ghp_`、`AIza`、JWT 等）和 PEM 私钥。裸 `key` 不再当敏感键，避免把 `invalid api key` 之类诊断文案误抹。日志按每次运行的随机 `runTag` 标注并在读取时精确过滤，跨会话不串读。
 
-**数据面**：`/api/dsh-multi-subagent/state`、`/runs`、`/events`、`/quota`、`/models`、`/welcome`，以及问询 MCP 端点 `/api/dsh-multi-subagent/mcp`。HTTP 校验环回地址、`Host`、`Origin` / `Referer` 同端口与 JSON Content-Type；`/runs` 不带 `sid` 时返回全部会话的运行供右侧全局分栏使用，终止请求仍按 `sid` 校验归属；`/events` 必须带 `callId` 且只返回该次运行在日志里的偏移窗口；`/state` 不返回其他会话的 `usage`。
+**数据面**：`/api/dsh-multi-subagent/state`、`/runs`、`/archive`、`/events`、`/quota`、`/models`、`/welcome`，以及问询 MCP 端点 `/api/dsh-multi-subagent/mcp`。HTTP 校验环回地址、`Host`、`Origin` / `Referer` 同端口与 JSON Content-Type；`/runs` 不带 `sid` 时返回全部会话的运行供右侧全局分栏使用，终止请求仍按 `sid` 校验归属；`/archive` 必须带 `sid` 与 `childId`，只返回该 DSH 会话的归档/活跃运行聚合；`/events` 必须带 `callId` 且只返回该次运行在日志里的偏移窗口；`/state` 不返回其他会话的 `usage`。
 
 **用量统计**：运行卡片、`ext_subagent_status` 与 `usage.tokens` 统计一次运行里各步 `[用量]` 之和（近似各步送进模型的上下文总量），不再只取最后一条。实时日志里每行 `[用量] N / size` 仍是该步的上下文占用，不是单次账单；累加值也不等于计费 token。插件显示与累计的 `usage.tokens` 是上下文处理量的近似，不是费用。升级到 0.6.4 之前已累计的 `usage.tokens` 仍是旧口径（每轮末次上下文），未回溯换算；升级后的增量按新口径累加。
 

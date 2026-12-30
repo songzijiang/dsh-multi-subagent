@@ -245,7 +245,7 @@ check('同步任务补写 subagent/catalog，终态结果持久化并随 /runs �
   assert.ok(delegateSource.includes("mode: 'external',"))
   assert.ok(delegateSource.includes('await ensureBlockingCatalogEntry('))
   assert.ok(delegateSource.includes('runs?.finish?.(id, status,'))
-  assert.ok(delegateSource.includes("finishRunOutcome(dshRun, 'done')"))
+  assert.ok(delegateSource.includes("finishRunOutcome(dshRun, 'done', undefined, { reply: outputText(result) })"))
   assert.match(delegateSource, /finishRunOutcome\(dshRun, 'failed'(?:,|\))/)
   assert.ok(delegateSource.includes("finishRunOutcome(dshRun, 'canceled')"))
   assert.ok(host.includes('createOutcomeStore'))
@@ -1192,7 +1192,7 @@ check('Codex app-server RPC 状态机：初始化错误、握手与额度响应'
 })
 
 await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 promptHead，/state 不泄全量 usage', async () => {
-  const { mountStateRoutes, STATE_PATH, RUNS_PATH, EVENTS_PATH } = await import('../lib/routes.mjs')
+  const { mountStateRoutes, STATE_PATH, RUNS_PATH, EVENTS_PATH, ARCHIVE_PATH } = await import('../lib/routes.mjs')
   const dir = mkdtempSync(join(tmpdir(), 'dsh-multi-routes-'))
   const logFile = join(dir, 'live.log')
   const a1 = '10:00:00 [启动] agy pid=1'
@@ -1221,9 +1221,16 @@ await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 p
     listOutcomes: (sid) => (sid === '' || sid === 'sess-a'
       ? [{
           id: 'run-done', sid: 'sess-a', status: 'done', title: '已完成', name: 'agy-done',
-          engine: 'codex', mode: 'blocking', endedAt: 99, promptHead: 'must-not-leak',
+          engine: 'codex', mode: 'blocking', conversationId: 'conv-done', endedAt: 99, promptHead: 'must-not-leak',
         }]
       : []),
+    archiveDetail: ({ sid, childId }) => sid === 'sess-a' && childId === 'run-a'
+      ? {
+          sid,
+          conversationId: 'conv-a',
+          runs: [{ id: 'run-a', sid, status: 'done', title: 'A', engine: 'antigravity', conversationId: 'conv-a', prompt: '任务 A', reply: '结果 A', events: [] }],
+        }
+      : undefined,
   }
   const global = {
     enabled: true, engine: 'codex', permission: 'allow', models: [],
@@ -1307,6 +1314,18 @@ await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 p
     assert.equal(list.body.outcomes[0].id, 'run-done')
     assert.equal(list.body.outcomes[0].status, 'done')
     assert.equal(list.body.outcomes[0].promptHead, undefined, 'outcomes 也要白名单裁剪')
+    assert.equal(list.body.outcomes[0].conversationId, 'conv-done', 'outcomes 必须透传 conversationId')
+
+    const archive = await call(handlers[ARCHIVE_PATH], `/api/dsh-multi-subagent/archive?sid=sess-a&childId=run-a`)
+    assert.equal(archive.status, 200)
+    assert.equal(archive.body.ok, true)
+    assert.equal(archive.body.conversationId, 'conv-a')
+    assert.equal(archive.body.runs.length, 1)
+    assert.equal(archive.body.runs[0].id, 'run-a')
+    const archiveWrongSid = await call(handlers[ARCHIVE_PATH], `/api/dsh-multi-subagent/archive?sid=sess-b&childId=run-a`)
+    assert.equal(archiveWrongSid.status, 404, '归档按 sid 隔离')
+    const archiveMissing = await call(handlers[ARCHIVE_PATH], `/api/dsh-multi-subagent/archive?sid=sess-a`)
+    assert.equal(archiveMissing.status, 400, '缺少 childId 必须拒绝')
 
     const state = await call(handlers[STATE_PATH], '/api/dsh-multi-subagent/state?sid=sess-a')
     assert.equal(state.body.ok, true)
@@ -1761,9 +1780,20 @@ check('欢迎弹窗：client apply 冒烟注册到 shell.overlay', () => {
     }
     const api = definition.factory((id) => (id === 'react' ? React : undefined))
     const registrations = []
+    const resourceProviders = []
+    const tabDefinitions = []
     const ctx = {
-      get() {
+      get(name) {
+        if (name === 'resources') {
+          return { register(provider) { resourceProviders.push(provider); return () => {} } }
+        }
+        if (name === 'sidebarRightTabs') {
+          return { register(definition) { tabDefinitions.push(definition); return () => {} } }
+        }
         return undefined
+      },
+      effect(callback) {
+        return callback()
       },
       slots: {
         inject(name, callback) {
@@ -1781,6 +1811,19 @@ check('欢迎弹窗：client apply 冒烟注册到 shell.overlay', () => {
     )
     assert.ok(welcome, 'client apply 必须把欢迎弹窗注册到 shell.overlay')
     assert.equal(typeof welcome.Component, 'function')
+    assert.equal(resourceProviders.length, 1)
+    assert.equal(resourceProviders[0].protocol, 'extsubagent')
+    assert.equal(tabDefinitions.length, 1)
+    assert.equal(tabDefinitions[0].kind, 'dsh-multi-subagent-extsubagent')
+    assert.deepEqual(tabDefinitions[0].patterns, ['dsh-resource://extsubagent/**'])
+    assert.equal(tabDefinitions[0].canOpen('dsh-resource://extsubagent/run/child-1?sid=s1'), true)
+    assert.equal(tabDefinitions[0].canOpen('dsh-resource://subagentchat/session/x'), false)
+    assert.ok(registrations.some((entry) =>
+      entry.options?.name === 'sidebar.right.pane.tab' && entry.options?.key === 'dsh-multi-subagent.extsubagent'))
+    assert.ok(registrations.some((entry) =>
+      entry.options?.name === 'sidebar.right.pane.tab.title' && entry.options?.key === 'dsh-multi-subagent.extsubagent'))
+    assert.ok(client.includes("'data-subagent-open-viewer'") || client.includes("'data-subagent-open-viewer': ''"))
+    assert.ok(client.includes('extSubagentContinuePrompt'))
   } finally {
     if (savedWindow === undefined) delete globalThis.window
     else globalThis.window = savedWindow
@@ -1857,6 +1900,147 @@ await checkAsync('createRuns：终态跨重启、手动终止立即记录且幂�
     })
     assert.equal(runs.get('perm-1').permission, 'allow')
     runs.remove('perm-1')
+
+    // A1：运行归档与按 conversation_id 聚合（含活跃运行合并）。
+    runs.add(activation('arch-1'), 's1', 'call-arch-1', {
+      title: '归档一',
+      engine: 'codex',
+      mode: 'blocking',
+      conversationId: 'conv-arch',
+      permission: 'allow',
+      model: 'gpt-5-codex',
+      effort: 'high',
+      prompt: '任务一',
+    })
+    runs.add(activation('arch-2'), 's1', 'call-arch-2', {
+      title: '归档二',
+      engine: 'codex',
+      mode: 'blocking',
+      conversationId: 'conv-arch',
+      permission: 'reject',
+      model: 'gpt-5-codex',
+      effort: 'low',
+      prompt: '任务二',
+    })
+    assert.equal(runs.finish('arch-1', 'done', { reply: '回复一' }), true)
+    assert.equal(runs.finish('arch-2', 'failed', {
+      reply: '部分输出',
+      diagnosis: { code: 'EMPTY_OUTPUT', summary: '没有输出', fixes: ['重试'] },
+    }), true)
+    runs.add(activation('arch-3'), 's1', 'call-arch-3', {
+      title: '进行中',
+      engine: 'codex',
+      mode: 'blocking',
+      conversationId: 'conv-arch',
+      permission: 'reject',
+      prompt: '任务三',
+    })
+    const detail = runs.archiveDetail({ sid: 's1', childId: 'arch-1' })
+    assert.ok(detail, '归档详情应可查')
+    assert.equal(detail.conversationId, 'conv-arch')
+    assert.deepEqual(detail.runs.map((item) => item.id).sort(), ['arch-1', 'arch-2', 'arch-3'])
+    const archivedOne = detail.runs.find((item) => item.id === 'arch-1')
+    assert.equal(archivedOne.prompt, '任务一')
+    assert.equal(archivedOne.reply, '回复一')
+    assert.equal(archivedOne.model, 'gpt-5-codex')
+    assert.equal(archivedOne.effort, 'high')
+    assert.equal(archivedOne.permission, 'allow')
+    assert.equal(archivedOne.status, 'done')
+    const archivedTwo = detail.runs.find((item) => item.id === 'arch-2')
+    assert.equal(archivedTwo.reply, '部分输出')
+    assert.equal(archivedTwo.diagnosis.code, 'EMPTY_OUTPUT')
+    assert.equal(detail.runs.find((item) => item.id === 'arch-3').status, 'running', '活跃运行合并到同一会话时间线')
+    assert.equal(runs.archiveDetail({ sid: 'other', childId: 'arch-1' }), undefined, '归档按 sid 隔离')
+    assert.equal(runs.archiveDetail({ sid: 's1', childId: 'missing' }), undefined)
+    runs.remove('arch-3')
+
+    // 生产时序：delegate 先 runs.remove，再把元数据随 meta 交给 finish；归档仍须完整。
+    runs.add(activation('removed-1'), 's1', 'call-removed', {
+      title: '移除后完成', engine: 'codex', mode: 'blocking', conversationId: 'conv-removed',
+      permission: 'allow', model: 'gpt-5-codex', effort: 'low', prompt: '先移除再完成',
+    })
+    runs.remove('removed-1')
+    assert.equal(runs.finish('removed-1', 'done', {
+      sid: 's1', title: '移除后完成', name: 'agy-removed-1', engine: 'codex', mode: 'blocking',
+      conversationId: 'conv-removed', permission: 'allow', model: 'gpt-5-codex', effort: 'low',
+      prompt: '先移除再完成', reply: '迟到但已归档', startedAt: 1234, runTag: 'abc123', liveOffset: -1,
+    }), true)
+    const removed = runs.archiveDetail({ sid: 's1', childId: 'removed-1' })
+    assert.ok(removed, '先 remove 再 finish 仍须归档')
+    assert.equal(removed.runs[0].prompt, '先移除再完成')
+    assert.equal(removed.runs[0].reply, '迟到但已归档')
+    assert.equal(removed.runs[0].model, 'gpt-5-codex')
+    assert.equal(removed.runs[0].startedAt, 1234)
+
+    // 手动终止路径：dispose/recordCanceled 必须先写归档，且后续终态不能覆盖。
+    runs.add(activation('kill-arch'), 's1', 'call-kill', {
+      title: '终止归档', engine: 'codex', mode: 'blocking', conversationId: 'conv-kill',
+      permission: 'allow', model: 'gpt-5-codex', effort: 'low', prompt: '终止前的任务',
+    })
+    assert.equal(runs.killById('kill-arch', 's1').found, true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const killed = runs.archiveDetail({ sid: 's1', childId: 'kill-arch' })
+    assert.ok(killed, '手动终止后仍应可查归档')
+    assert.equal(killed.runs[0].status, 'canceled')
+    assert.equal(killed.runs[0].prompt, '终止前的任务')
+    assert.equal(killed.runs[0].model, 'gpt-5-codex')
+    assert.equal(runs.finish('kill-arch', 'done', { sid: 's1' }), false, '手动终止后晚到的 done 不能覆盖归档')
+    const killedAfter = runs.archiveDetail({ sid: 's1', childId: 'kill-arch' })
+    assert.equal(killedAfter.runs[0].status, 'canceled')
+    assert.equal(killedAfter.runs[0].prompt, '终止前的任务', '晚到终态不得清空归档详情')
+
+    // 终态 outcomes 与归档聚合：同一 conversation 中只有 outcomes、没有归档的旧轮次也要出现。
+    const outcomesPath = join(dir, 'multi-subagent-outcomes.json')
+    const outcomesRaw = JSON.parse(readFileSync(outcomesPath, 'utf8'))
+    outcomesRaw.outcomes.push({
+      id: 'legacy-in-conv', sid: 's1', status: 'done', title: '旧历史', name: 'old', engine: 'codex',
+      mode: 'blocking', conversationId: 'conv-arch', endedAt: 50,
+    })
+    writeFileSync(outcomesPath, JSON.stringify(outcomesRaw), 'utf8')
+    const mergedRuns = createRuns({ warn() {}, info() {} })
+    const mergedDetail = mergedRuns.archiveDetail({ sid: 's1', childId: 'arch-1' })
+    assert.ok(mergedDetail.runs.some((item) => item.id === 'legacy-in-conv'), '同会话的 outcomes 旧记录应补入聚合')
+
+    // 过程事件按 runTag 过滤并写入归档。
+    const savedLiveEnv = process.env.MULTI_SUBAGENT_LIVE_LOG
+    process.env.MULTI_SUBAGENT_LIVE_LOG = join(dir, 'events.log')
+    try {
+      const beforeRun = '10:00:00 [启动] other-task [run:bbbbbb]\n10:00:00 [工具] othering [run:bbbbbb]\n'
+      const runOffset = Buffer.byteLength(beforeRun)
+      writeFileSync(
+        process.env.MULTI_SUBAGENT_LIVE_LOG,
+        beforeRun + [
+          '10:00:01 [启动] ours [run:cccccc]',
+          '10:00:02 [退出] code=0 [run:cccccc]',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      runs.add(activation('ev-1'), 's1', 'call-ev', {
+        title: '事件归档', engine: 'codex', mode: 'blocking', conversationId: 'conv-ev',
+        permission: 'reject', prompt: '事件任务', runTag: 'cccccc', liveOffset: runOffset,
+      })
+      assert.equal(runs.finish('ev-1', 'done', { reply: '完成' }), true)
+      const evDetail = runs.archiveDetail({ sid: 's1', childId: 'ev-1' })
+      const evEvents = evDetail.runs[0].events || []
+      assert.ok(evEvents.some((line) => line.includes('ours')), '归档应包含本次运行的事件')
+      assert.ok(evEvents.every((line) => !line.includes('other-task')), '归档不得混入其他 runTag 的事件')
+      assert.equal(evDetail.runs[0].eventsTruncated, false, '从非零运行起点读取不应误报截断')
+    } finally {
+      if (savedLiveEnv === undefined) delete process.env.MULTI_SUBAGENT_LIVE_LOG
+      else process.env.MULTI_SUBAGENT_LIVE_LOG = savedLiveEnv
+    }
+
+    // 卸载清理：clear() 里通过 recordCanceled 写归档。
+    runs.add(activation('clear-arch'), 's1', 'call-clear', {
+      title: '卸载归档', engine: 'codex', mode: 'blocking', conversationId: 'conv-clear',
+      permission: 'allow', prompt: '卸载前任务', model: 'gpt-5-codex',
+    })
+    runs.clear()
+    const cleared = runs.archiveDetail({ sid: 's1', childId: 'clear-arch' })
+    assert.ok(cleared, 'clear() 后应可查归档')
+    assert.equal(cleared.runs[0].status, 'canceled')
+    assert.equal(cleared.runs[0].prompt, '卸载前任务')
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome

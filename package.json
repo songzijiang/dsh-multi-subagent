@@ -71,6 +71,7 @@
     "lib/routes.mjs",
     "lib/quota.mjs",
     "lib/outcomes.mjs",
+    "lib/run-archive.mjs",
     "lib/http-utils.mjs",
     "lib/step-category.mjs",
     "lib/diagnostics.mjs",
