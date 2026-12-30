@@ -104,8 +104,17 @@ function createMockRuns() {
   }
 }
 
-function createHarness({ engine = 'antigravity', permission = 'allow', deferResults = false } = {}) {
-  const state = { enabled: true, engine, permission, model: 'follow', codexModel: 'follow', claudeModel: 'follow' }
+function createHarness({ engine = 'antigravity', permission = 'allow', deferResults = false, preflight = false } = {}) {
+  const state = {
+    enabled: true,
+    engine,
+    permission,
+    model: 'follow',
+    codexModel: 'follow',
+    codexEffort: 'follow',
+    claudeModel: 'follow',
+    claudeEffort: 'follow',
+  }
   const starts = []
   const pendingResults = []
   const runs = createMockRuns()
@@ -169,7 +178,7 @@ function createHarness({ engine = 'antigravity', permission = 'allow', deferResu
     store: { forSession: () => state, addUsage() {} },
     runs,
     log,
-    preflight: false,
+    preflight,
     refreshQuota: false,
   })
   harness.execFor = (sid, extra = {}) => ({
@@ -201,6 +210,12 @@ await check('工具 schema：conversation_id 参数、返回字段与列表工�
   assert.equal(delegate.parameters.properties.fresh.type, 'boolean')
   assert.ok(delegate.parameters.properties.prompt && delegate.parameters.properties.title && delegate.parameters.properties.cwd)
   assert.ok(delegate.parameters.properties.background)
+  assert.equal(delegate.parameters.properties.model.type, 'string')
+  assert.match(delegate.parameters.properties.model.description, /省略继承/)
+  assert.deepEqual(delegate.parameters.properties.permission.enum, ['allow', 'reject'])
+  assert.match(delegate.parameters.properties.permission.description, /reject.*不能提升为 allow/)
+  assert.equal(delegate.parameters.properties.effort.type, 'string')
+  assert.match(delegate.parameters.properties.effort.description, /Antigravity/)
   assert.ok(delegate.output.schema.properties.conversation_id)
   assert.equal(harness.tools.replyTool.name, REPLY_TOOL_NAME)
   const listTool = harness.tools.conversationsTool
@@ -208,6 +223,230 @@ await check('工具 schema：conversation_id 参数、返回字段与列表工�
   assert.equal(CONVERSATIONS_TOOL_NAME, 'ext_subagent_conversations')
   assert.match(listTool.description, /只返回当前 DSH 会话|不返回其他 DSH 会话/)
   assert.equal(listTool.parameters.additionalProperties, false)
+})
+
+await check('单次 model / effort / permission：覆盖继承、follow 与权限上限、不指定语义', async () => {
+  freshHome()
+  const codex = createHarness({ engine: 'codex', permission: 'allow' })
+  codex.state.codexModel = 'gpt-5-codex'
+  codex.state.codexEffort = 'low'
+  const sid = 'sid-overrides'
+  const overridden = await codex.call(sid, {
+    fresh: true,
+    title: '覆盖',
+    model: 'gpt-5-codex-mini',
+    effort: 'high',
+    permission: 'reject',
+  })
+  assert.equal(overridden.ok, true, overridden.summary)
+  assert.equal(codex.starts[0].override.model, 'gpt-5-codex-mini')
+  assert.equal(codex.starts[0].override.effort, 'high')
+  assert.equal(codex.starts[0].override.permission, 'reject')
+  assert.equal(codex.state.codexModel, 'gpt-5-codex', '单次 model 不写回会话设置')
+  assert.equal(codex.state.codexEffort, 'low')
+  assert.equal(codex.state.permission, 'allow')
+  const record = readConversation('codex', sid, overridden.conversation_id)
+  assert.ok(record)
+  for (const key of ['model', 'permission', 'effort']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, key), false, `会话记录不得写入单次 ${key}`)
+  }
+  const inherited = await codex.call(sid, { fresh: true, title: '继承' })
+  assert.equal(inherited.ok, true, inherited.summary)
+  assert.equal(codex.starts[1].override.model, 'gpt-5-codex')
+  assert.equal(codex.starts[1].override.effort, 'low')
+  assert.equal(codex.starts[1].override.permission, 'allow')
+  const defaults = await codex.call(sid, { fresh: true, title: '引擎默认', model: 'follow', effort: 'follow' })
+  assert.equal(defaults.ok, true, defaults.summary)
+  assert.equal(codex.starts[2].override.model, 'follow')
+  assert.equal(codex.starts[2].override.effort, 'follow')
+
+  // 会话权限为仅审阅时，单次调用不能提升为 allow，且参数错误不得启动或创建会话。
+  const rejected = createHarness({ engine: 'codex', permission: 'reject' })
+  const escalated = await rejected.call('sid-perm-reject', { fresh: true, permission: 'allow' })
+  assert.equal(escalated.ok, false)
+  assert.equal(escalated.diagnosis.code, 'INVALID_REQUEST')
+  assert.equal(rejected.starts.length, 0, '被拒绝的权限提升不得启动 CLI')
+  assert.equal((await rejected.list('sid-perm-reject')).conversations.length, 0, '参数错误不得创建会话记录')
+  const enforced = await rejected.call('sid-perm-reject', { fresh: true, permission: 'reject' })
+  assert.equal(enforced.ok, true, enforced.summary)
+  assert.equal(rejected.starts[0].override.permission, 'reject')
+
+  // 设置为“不指定”时由单次调用决定；调用也不传时按 reject 处理。
+  const unspecified = createHarness({ engine: 'codex', permission: 'unspecified' })
+  const sidUnspecified = 'sid-perm-unspecified'
+  const unspecifiedDefault = await unspecified.call(sidUnspecified, { fresh: true, title: '未声明' })
+  assert.equal(unspecifiedDefault.ok, true, unspecifiedDefault.summary)
+  assert.equal(unspecified.starts[0].override.permission, 'reject')
+  const specifiedAllow = await unspecified.call(sidUnspecified, { fresh: true, title: '单次允许', permission: 'allow' })
+  assert.equal(specifiedAllow.ok, true, specifiedAllow.summary)
+  assert.equal(unspecified.starts[1].override.permission, 'allow')
+  const specifiedReject = await unspecified.call(sidUnspecified, { fresh: true, title: '单次拒绝', permission: 'reject' })
+  assert.equal(specifiedReject.ok, true, specifiedReject.summary)
+  assert.equal(unspecified.starts[2].override.permission, 'reject')
+
+  // 非法参数必须在写会话/启动之前报 INVALID_REQUEST。
+  const invalid = createHarness({ engine: 'codex', permission: 'allow' })
+  for (const bad of [
+    { model: '../evil' },
+    { model: '' },
+    { model: null },
+    { model: '   ' },
+    { model: 123 },
+    { effort: 'ultra' },
+    { effort: '' },
+    { effort: null },
+    { effort: '   ' },
+    { effort: false },
+    { permission: 'admin' },
+    { permission: 'unspecified' },
+    { permission: null },
+    { permission: '   ' },
+    { permission: {} },
+  ]) {
+    const result = await invalid.call('sid-invalid', { fresh: true, ...bad })
+    assert.equal(result.ok, false, JSON.stringify(bad))
+    assert.equal(result.diagnosis.code, 'INVALID_REQUEST', JSON.stringify(bad))
+  }
+  assert.equal(invalid.starts.length, 0, '非法参数不得启动 CLI')
+  assert.equal((await invalid.list('sid-invalid')).conversations.length, 0, '非法参数不得创建会话记录')
+
+  // 对已有 conversation_id 传非法单次参数：不改默认会话、不占租约、不再启动。
+  const existing = createHarness({ engine: 'codex', permission: 'allow' })
+  const first = await existing.call('sid-invalid-existing', { fresh: true, title: '已有会话' })
+  assert.equal(first.ok, true, first.summary)
+  await waitFor(
+    () => conversationLeaseOwner('codex', 'sid-invalid-existing', first.conversation_id) === undefined,
+    3000,
+    '首个租约释放',
+  )
+  const beforeInvalid = await existing.list('sid-invalid-existing')
+  const badExisting = await existing.call('sid-invalid-existing', {
+    conversation_id: first.conversation_id,
+    title: '非法覆盖',
+    model: null,
+  })
+  assert.equal(badExisting.ok, false)
+  assert.equal(badExisting.diagnosis.code, 'INVALID_REQUEST')
+  assert.equal(existing.starts.length, 1, '非法参数不得为已有会话再启动')
+  const afterInvalid = await existing.list('sid-invalid-existing')
+  assert.equal(afterInvalid.conversations.length, beforeInvalid.conversations.length)
+  assert.equal(afterInvalid.default_conversation_id, first.conversation_id)
+  assert.equal(afterInvalid.conversations[0].last_used_at, beforeInvalid.conversations[0].last_used_at)
+  assert.equal(conversationLeaseOwner('codex', 'sid-invalid-existing', first.conversation_id), undefined)
+
+  // Antigravity 的强度包含在模型 ID 中：可单次覆盖模型，但不能单独传具体 effort。
+  const agy = createHarness({ engine: 'antigravity', permission: 'allow' })
+  agy.state.model = 'gemini-4-neon-medium'
+  const agyModel = await agy.call('sid-agy', {
+    fresh: true,
+    model: 'gemini-4-carbon-high',
+    effort: 'follow',
+  })
+  assert.equal(agyModel.ok, true, agyModel.summary)
+  assert.equal(agy.starts[0].override.model, 'gemini-4-carbon-high')
+  assert.equal(agy.starts[0].override.effort, 'follow')
+  assert.equal(agy.state.model, 'gemini-4-neon-medium', '单次 model 不写回会话设置')
+  const agyBad = await agy.call('sid-agy', { effort: 'high' })
+  assert.equal(agyBad.ok, false)
+  assert.equal(agyBad.diagnosis.code, 'INVALID_REQUEST')
+  assert.match(agyBad.summary, /Antigravity/)
+  assert.equal(agy.starts.length, 1, 'Antigravity 不支持的单独 effort 不得启动')
+
+  // 首次自检必须看到本次生效模型/权限，而不是未覆盖的会话快照。
+  const preflightCalls = []
+  const preflightHarness = createHarness({
+    engine: 'antigravity',
+    permission: 'allow',
+    preflight: {
+      ensure: async (input) => {
+        preflightCalls.push({ engine: input.engine, model: input.state.model, permission: input.state.permission })
+        return { ran: false }
+      },
+    },
+  })
+  preflightHarness.state.model = 'gemini-4-neon-medium'
+  const preflightResult = await preflightHarness.call('sid-preflight', {
+    fresh: true,
+    title: '自检生效模型',
+    model: 'claude-sonnet-5-5-high',
+    permission: 'reject',
+  })
+  assert.equal(preflightResult.ok, true, preflightResult.summary)
+  assert.equal(preflightCalls.length, 1)
+  assert.equal(preflightCalls[0].model, 'claude-sonnet-5-5-high', '自检必须按本次生效模型检查额度分组')
+  assert.equal(preflightCalls[0].permission, 'reject', '自检必须看到本次生效权限')
+  assert.equal(preflightHarness.state.model, 'gemini-4-neon-medium', '自检快照不得写回会话设置')
+
+  // Claude 的思考强度是独立参数。
+  const claude = createHarness({ engine: 'claude', permission: 'allow' })
+  claude.state.claudeModel = 'claude-sonnet-5-5-high'
+  claude.state.claudeEffort = 'low'
+  const claudeRun = await claude.call('sid-claude', {
+    fresh: true,
+    effort: 'max',
+    model: 'claude-opus-5-5-high',
+  })
+  assert.equal(claudeRun.ok, true, claudeRun.summary)
+  assert.equal(claude.starts[0].override.engine, 'claude')
+  assert.equal(claude.starts[0].override.model, 'claude-opus-5-5-high')
+  assert.equal(claude.starts[0].override.effort, 'max')
+  assert.equal(claude.state.claudeModel, 'claude-sonnet-5-5-high')
+  assert.equal(claude.state.claudeEffort, 'low')
+  assert.equal(claude.state.permission, 'allow')
+
+  // Codex 支持 minimal，Claude 不支持。
+  const codexMinimal = createHarness({ engine: 'codex', permission: 'allow' })
+  const minimalOk = await codexMinimal.call('sid-codex-minimal', { fresh: true, effort: 'minimal' })
+  assert.equal(minimalOk.ok, true, minimalOk.summary)
+  assert.equal(codexMinimal.starts[0].override.effort, 'minimal')
+  const claudeMinimal = createHarness({ engine: 'claude', permission: 'allow' })
+  const minimalBad = await claudeMinimal.call('sid-claude-minimal', { fresh: true, effort: 'minimal' })
+  assert.equal(minimalBad.ok, false)
+  assert.equal(minimalBad.diagnosis.code, 'INVALID_REQUEST')
+  assert.equal(claudeMinimal.starts.length, 0)
+})
+
+await check('生效权限贯穿运行记录、失败诊断与后台提示', async () => {
+  freshHome()
+  const diag = createHarness({ engine: 'codex', permission: 'allow' })
+  diag.nextResult = { stopReason: 'completed', output: [] }
+  const rejectedDiag = await diag.call('sid-diag-reject', {
+    fresh: true,
+    title: '空输出降级',
+    permission: 'reject',
+  })
+  assert.equal(rejectedDiag.ok, false)
+  assert.equal(rejectedDiag.diagnosis.code, 'EMPTY_OUTPUT')
+  assert.ok(
+    JSON.stringify(rejectedDiag.diagnosis.fixes).includes('仅审阅'),
+    '失败诊断必须使用本次生效的 reject 权限，而不是会话的 allow',
+  )
+
+  const bg = createHarness({ engine: 'codex', permission: 'allow', deferResults: true })
+  const start = await bg.call('sid-bg-perm', {
+    fresh: true,
+    title: '后台降级',
+    permission: 'reject',
+    background: true,
+  })
+  assert.equal(start.ok, true, start.summary)
+  assert.ok(start.summary.includes('当前权限为 reject'), '后台回执应提示本次生效的 reject 权限')
+  assert.equal(bg.runs.list('sid-bg-perm')[0].permission, 'reject')
+  bg.releaseAll()
+  await waitFor(() => bg.runs.finished.length === 1, 3000, '后台完成')
+
+  const bgAllow = createHarness({ engine: 'codex', permission: 'unspecified', deferResults: true })
+  const startAllow = await bgAllow.call('sid-bg-allow', {
+    fresh: true,
+    title: '后台允许',
+    permission: 'allow',
+    background: true,
+  })
+  assert.equal(startAllow.ok, true, startAllow.summary)
+  assert.ok(!startAllow.summary.includes('当前权限为 reject'), '生效权限为 allow 时不得出现 reject 提示')
+  assert.equal(bgAllow.runs.list('sid-bg-allow')[0].permission, 'allow')
+  bgAllow.releaseAll()
+  await waitFor(() => bgAllow.runs.finished.length === 1, 3000, '后台完成（允许）')
 })
 
 await check('fresh 两个会话各自 ID；默认 latest；按 ID 续接任一会话且互不覆盖', async () => {

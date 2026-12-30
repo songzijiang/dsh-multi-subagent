@@ -22,14 +22,16 @@
 | `codex` | Codex | `codex`（PATH）或 `MULTI_SUBAGENT_CODEX` / `ANTIGRAVITY_CODEX` | `codex exec --json` |
 | `claude` | Claude Code | `claude`（PATH）或 `MULTI_SUBAGENT_CLAUDE` / `ANTIGRAVITY_CLAUDE` | `claude -p --output-format stream-json` |
 
-三个引擎共用开关与权限设置；模型与思考强度按引擎分别记住（`model` 对应 Antigravity，`codexModel` / `codexEffort`、`claudeModel` / `claudeEffort` 分别对应另两个引擎）。
+三个引擎共用开关与权限设置；模型与思考强度按引擎分别记住（`model` 对应 Antigravity，`codexModel` / `codexEffort`、`claudeModel` / `claudeEffort` 分别对应另两个引擎）。每次 `ext_subagent` 调用还可以用 `model` / `permission` / `effort` 单次覆盖这些设置，单次值不写回设置，也不记入会话记录。
 
-- **权限**：面板为「仅审阅（`reject`）/ 文件操作（`allow`）」。
+- **权限**：面板为「仅审阅（`reject`）/ 不指定（`unspecified`）/ 文件操作（`allow`）」。
   - 新装默认 `enabled: true`、`permission: allow`（可直接改文件、执行命令，请谨慎使用）；显式保存的 `reject` / `enabled: false` 保持不变。
+  - `unspecified` 表示会话不预设权限，由每次 `ext_subagent` 的 `permission` 参数决定（`allow` 或 `reject`）；调用方也不传时按 `reject` 处理。
+  - `reject` 是硬上限：会话为仅审阅时，单次调用不能提升为 `allow`；会话为 `allow` 时，单次调用可降级为 `reject`。
   - `allow` 下 Antigravity 放行工具授权请求；Codex 使用 `--dangerously-bypass-approvals-and-sandbox`；Claude 使用 `--permission-mode bypassPermissions --dangerously-skip-permissions`。
   - `reject` 下 Antigravity 拒绝全部工具授权（只放行 `ask_main_agent`），Codex 用只读沙箱，Claude 用 `dontAsk` 且只允许 `ask_main_agent`。
   - 字段缺失时按新装默认；字段值非法（手改坏了）按 `reject`；设置文件损坏或不可读时回退为关闭 + `reject`。
-- **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID。
+- **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID。Antigravity 的思考强度已包含在模型名里（如 `gemini-4-carbon-high`）；Codex / Claude 的 `effort` 是独立参数。
 - **启动与进程清理**：三个 ACP 后端都用宿主 Node（`DSH_NODE_EXECUTABLE || process.execPath`，配合 `ELECTRON_RUN_AS_NODE=1`）启动 shim，不依赖子进程 `PATH` 里的 `node`。启动原生 CLI 时自动剔除 `ELECTRON_RUN_AS_NODE`。Windows 上查询模型、额度、运行都不弹控制台窗，终止进程树走 `taskkill /T /F`；macOS / Linux 以独立进程组启动子 CLI，终止时先发 `SIGTERM`，超时升级 `SIGKILL` 整组回收。
 - **CLI 入口发现**：新环境变量优先，其次 `PATH`，再查各平台常见目录。Windows 的 agy 还会回退 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe`；macOS / Linux 额外扫描 `/usr/local/bin`、`~/.local/bin`、pnpm / bun / volta 与 nvm / fnm 版本目录（macOS 另含 `/opt/homebrew/bin`、asdf / mise），并按 POSIX 可执行位校验，agy 另回退 `~/.gemini/bin/agy`。Codex 覆盖 win32 / darwin / linux × x64 / arm64 六种平台包，优先直连原生二进制；npm 全局包装缺平台二进制（半装坏掉）时跳过它，继续找并最后回退 `~/.codex/packages/app-server-daemon/releases/*/bin/codex(.exe)` 里可用的版本，全部找不到才回退 `codex.js`；Claude 原生二进制直连，npm 包装脚本（含 POSIX symlink 指向 `cli.js` / `cli-wrapper.cjs`）经宿主 Node 启动。宿主的当前会话覆盖文件会把已解析的绝对路径传给 shim，避免两边 `PATH` 不一致。
 - **额度显示**：Antigravity 走 `/quota`；Codex 官方账号走 app-server 的 `account/rateLimits/read`；Claude 官方账号读取 `~/.claude.json` 的 `cachedUsageUtilization`（过期、换号或窗口已重置时提示去 `/usage` 刷新）；指向 DeepSeek API 时显示该账户余额。API Key 按量计费不显示订阅窗口，第三方网关没有额度接口时显示中性提示。额度只用于显示；运行前的红点拦截只针对 Antigravity，不阻断 Codex / Claude。
@@ -38,8 +40,9 @@
 
 ## 工具
 
-- `ext_subagent(prompt, title, cwd?, fresh?, conversation_id?, background?)`：把任务交给当前引擎的外部子代理。
+- `ext_subagent(prompt, title, cwd?, model?, permission?, effort?, fresh?, conversation_id?, background?)`：把任务交给当前引擎的外部子代理。
   - 默认等结果（PTC 脚本内调用始终等结果）；仅当 `background=true`、同会话已有任务在运行、或 prompt 开头有明确后台指令时转后台。后台结果由 DSH 完成通知送达。
+  - 单次覆盖（不写回设置、不记入会话）：`model` 省略继承当前会话设置，`follow` 表示使用引擎默认；`effort` 仅 Codex / Claude 支持具体档位（Codex：`minimal` / `low` / `medium` / `high` / `xhigh` / `max`；Claude：`low` / `medium` / `high` / `xhigh` / `max`；Antigravity 只可省略或传 `follow`），省略继承会话设置，`follow` 表示引擎默认；`permission` 只能传 `allow` 或 `reject`，按上节规则受会话权限上限约束。非法值（含显式 `null`）直接返回 `INVALID_REQUEST`，不启动子代理也不创建会话记录。
   - `fresh=true` 新建一个独立会话，保存为当前「DSH 会话 + 引擎」的新记录并返回新的稳定 `conversation_id`；省略 `fresh` 且不传 `conversation_id` 时，按「DSH 会话 + 引擎」续接默认（最近使用）会话，保持旧行为。默认指针与最近使用时间只在上游会话真正建立/加载成功后更新，因此启动或运行期失败不会劫持默认会话；未建立上游会话的空记录会被回滚。
   - `conversation_id` 从 `ext_subagent_conversations` 的返回里取，用于精确续接某一条已保存会话（Antigravity 走 `session/load`，Codex/Claude 走各自 CLI 的 resume 参数）。ID 不存在、属于其他 DSH 会话/引擎、尚未建立上游会话，或正被另一个任务占用时直接报错，不会退回默认/latest，也不会新建。`conversation_id` 与 `fresh=true` 同时出现会报参数错误。
   - 成功结果、阻塞中的提问结果、后台立即返回结果都会带 `conversation_id`，`summary` 末尾也附有可继续提示；失败结果若记录仍存在会保留 `conversation_id` 以便追踪，但不会提示「可继续此会话」。被回滚的空会话不再返回 ID。后台运行期间的 `ext_subagent_status` 与终态记录会保留该 ID；后台失败诊断通知也会附上仍存在的 ID。DSH 原生的后台完成通知只保证任务标题/名称，不会自动展开这个字段，需要时用列表工具或状态工具查。

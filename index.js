@@ -40,6 +40,7 @@ import {
   isValidEngine,
   isValidEngineEffort,
   isValidModelId,
+  isValidPermissionSetting,
   isValidPromptPreset,
   loadSettings,
   messageOf,
@@ -60,7 +61,7 @@ const UI_PATCH_RESTART_KEY = Symbol.for('dsh-multi-subagent.uiPatchRestartRequir
 function pick(patch) {
   const out = {}
   if (typeof patch.enabled === 'boolean') out.enabled = patch.enabled
-  if (patch.permission === 'allow' || patch.permission === 'reject') out.permission = patch.permission
+  if (isValidPermissionSetting(patch.permission)) out.permission = patch.permission
   if (typeof patch.model === 'string' && patch.model !== '') out.model = patch.model
   if (typeof patch.acpLog === 'boolean') out.acpLog = patch.acpLog
   if (Array.isArray(patch.models) && patch.models.length > 0) out.models = patch.models
@@ -88,7 +89,7 @@ const SESSION_KEYS = new Set([
   'customPrompt',
 ])
 
-function createStore(log, onUpdate) {
+export function createStore(log, onUpdate) {
   let global = loadSettings()
   const sessions = new Map()
 
@@ -335,6 +336,7 @@ export function createRuns(log) {
           typeof meta?.conversationId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(meta.conversationId)
             ? meta.conversationId
             : '',
+        permission: meta?.permission === 'allow' ? 'allow' : 'reject',
       })
       return id
     },

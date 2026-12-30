@@ -43,6 +43,7 @@ import {
   clearSessionOverride,
   isValidEngineEffort,
   isValidModelId,
+  isValidPermissionSetting,
   loadSettings,
   normalizeSettings,
   readSessionOverride,
@@ -163,8 +164,9 @@ check('前端按引擎切换图标并使用新 API/模块 ID', () => {
   assert.ok(client.includes('maxHeight: anchor.maxHeight'))
 })
 
-check('权限用仅审阅/文件操作表述，提示词折叠只留三角箭头', () => {
+check('权限用仅审阅/不指定/文件操作表述，提示词折叠只留三角箭头', () => {
   assert.ok(client.includes("label: '仅审阅'"))
+  assert.ok(client.includes("label: '不指定'"))
   assert.ok(client.includes("label: '文件操作'"))
   assert.ok(!client.includes("label: '拒绝'") && !client.includes("label: '允许'"))
   assert.ok(!client.includes('放行后子代理可以在无确认的情况下执行命令与写文件'))
@@ -715,6 +717,9 @@ check('默认启用且默认 permission 为 allow，显式 reject 保留只读',
   assert.equal(normalizeSettings({ permission: 'bogus' }).permission, 'reject', '非法 permission 必须 fail-closed')
   assert.equal(normalizeSettings({ permission: 'allow' }).permission, 'allow')
   assert.equal(normalizeSettings({ permission: 'reject' }).permission, 'reject')
+  assert.equal(normalizeSettings({ permission: 'unspecified' }).permission, 'unspecified')
+  assert.equal(isValidPermissionSetting('unspecified'), true)
+  assert.equal(isValidPermissionSetting('bogus'), false)
   assert.equal(normalizeSettings({ enabled: null }).enabled, false)
   assert.equal(normalizeSettings({ permission: null }).permission, 'reject')
 })
@@ -1339,6 +1344,110 @@ await checkAsync('HTTP 路由：/events 按 callId 窗口隔离，/runs 不出 p
   }
 })
 
+await checkAsync('权限不指定：设置存储接受 unspecified，HTTP 路由接受并拒绝非法值', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-perm-unspecified-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  try {
+    const { createStore } = await import('../index.js')
+    const store = createStore({ warn() {}, info() {} })
+    const updated = store.update({ permission: 'unspecified' }, 'sess-perm')
+    assert.equal(updated.permission, 'unspecified')
+    assert.equal(store.forSession('sess-perm').permission, 'unspecified')
+    assert.equal(loadSettings().permission, 'unspecified')
+    const afterInvalid = store.update({ permission: 'bogus' }, 'sess-perm')
+    assert.equal(afterInvalid.permission, 'unspecified', '非法 permission 不得写回或改变 unspecified')
+    assert.equal(loadSettings().permission, 'unspecified')
+
+    const { mountStateRoutes, STATE_PATH } = await import('../lib/routes.mjs')
+    const recorded = []
+    const current = {
+      enabled: true,
+      engine: 'antigravity',
+      permission: 'allow',
+      model: 'follow',
+      promptPreset: 'balanced',
+      customPrompt: '',
+      models: [],
+    }
+    const fakeStore = {
+      global: () => current,
+      forSession: () => current,
+      usage: () => ({ runs: 0, toolCalls: 0, tokens: 0, seconds: 0 }),
+      update: (patch, sid) => {
+        recorded.push({ patch, sid })
+        return { ...current, ...patch }
+      },
+    }
+    const handlers = {}
+    const ctx = {
+      get(name) {
+        if (name === 'webServer') {
+          return {
+            register(route) {
+              handlers[route.path] = route.handler
+              return () => {}
+            },
+          }
+        }
+        return undefined
+      },
+      inject() {
+        return () => {}
+      },
+    }
+    const dispose = mountStateRoutes(ctx, {
+      store: fakeStore,
+      runs: { list: () => [], offsets: () => [] },
+      log: { warn() {}, info() {} },
+    })
+    const post = (payload) =>
+      new Promise((resolve, reject) => {
+        const res = {
+          statusCode: 0,
+          setHeader() {},
+          end(chunk) {
+            try {
+              resolve({ status: this.statusCode, body: JSON.parse(String(chunk)) })
+            } catch (error) {
+              reject(error)
+            }
+          },
+        }
+        const req = Readable.from([Buffer.from(JSON.stringify(payload))])
+        req.method = 'POST'
+        req.url = STATE_PATH
+        req.headers = {
+          host: '127.0.0.1:56458',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        }
+        req.socket = { remoteAddress: '127.0.0.1' }
+        try {
+          Promise.resolve(handlers[STATE_PATH](req, res)).catch(reject)
+        } catch (error) {
+          reject(error)
+        }
+      })
+    try {
+      const accepted = await post({ sid: 'sess-perm', permission: 'unspecified' })
+      assert.equal(accepted.status, 200)
+      assert.equal(accepted.body.ok, true)
+      assert.deepEqual(recorded, [{ patch: { permission: 'unspecified' }, sid: 'sess-perm' }])
+      const rejected = await post({ sid: 'sess-perm', permission: 'bogus' })
+      assert.equal(rejected.status, 400)
+      assert.equal(rejected.body.error, 'invalid-permission')
+      assert.equal(recorded.length, 1)
+    } finally {
+      dispose?.()
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 await checkAsync('HTTP 路由：未实际写入分类补丁时不提示重启', async () => {
   const { mountStateRoutes, STATE_PATH } = await import('../lib/routes.mjs')
   const handlers = {}
@@ -1740,6 +1849,14 @@ await checkAsync('createRuns：终态跨重启、手动终止立即记录且幂�
     const reloaded = createRuns({ warn() {}, info() {} })
     assert.deepEqual(reloaded.listOutcomes('s1').map((entry) => entry.id).sort(), ['clear-1', 'done-1', 'kill-1'])
     assert.equal(reloaded.listOutcomes('s1').find((entry) => entry.id === 'done-1').status, 'done')
+    runs.add(activation('perm-1'), 's1', 'call-perm', {
+      title: '权限继承',
+      engine: 'codex',
+      mode: 'blocking',
+      permission: 'allow',
+    })
+    assert.equal(runs.get('perm-1').permission, 'allow')
+    runs.remove('perm-1')
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
