@@ -13,7 +13,7 @@
  * 连日志都不会留下。
  */
 
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -22,10 +22,11 @@ import { createCliManager } from './lib/cli-manager.mjs'
 import { createSubagentTools } from './lib/delegate.mjs'
 import { cleanupRunDiagnostics } from './lib/diagnostics.mjs'
 import { createDisclosure } from './lib/gate.mjs'
-import { ASK_MCP_PATH, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
-import { sanitize } from './lib/live-log.mjs'
+import { ASK_MCP_PATH, CONVERSATIONS_TOOL_NAME, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from './lib/identity.mjs'
+import { filterEventsByRunTag, readLiveTail, sanitize, stripRunTag } from './lib/live-log.mjs'
 import { mountWebServerRoutes } from './lib/http-utils.mjs'
-import { createOutcomeStore } from './lib/outcomes.mjs'
+import { createOutcomeStore, OUTCOMES_LIMIT } from './lib/outcomes.mjs'
+import { createRunArchive, RUN_EVENT_HEAD_LINES, RUN_EVENT_LINES_MAX } from './lib/run-archive.mjs'
 import { createPreflight, RUNTIME_FILES } from './lib/preflight.mjs'
 import { setCliQuotaLogger } from './lib/cli-quota.mjs'
 import { setModelLogger } from './lib/cli-models.mjs'
@@ -40,7 +41,9 @@ import {
   isValidEngine,
   isValidEngineEffort,
   isValidModelId,
+  isValidPermissionSetting,
   isValidPromptPreset,
+  liveLogPath,
   loadSettings,
   messageOf,
   normalizeCustomPrompt,
@@ -60,8 +63,8 @@ const UI_PATCH_RESTART_KEY = Symbol.for('dsh-multi-subagent.uiPatchRestartRequir
 function pick(patch) {
   const out = {}
   if (typeof patch.enabled === 'boolean') out.enabled = patch.enabled
-  if (patch.permission === 'allow' || patch.permission === 'reject') out.permission = patch.permission
-  if (typeof patch.model === 'string' && patch.model !== '') out.model = patch.model
+  if (isValidPermissionSetting(patch.permission)) out.permission = patch.permission
+  if (typeof patch.model === 'string' && isValidModelId(patch.model)) out.model = patch.model.trim()
   if (typeof patch.acpLog === 'boolean') out.acpLog = patch.acpLog
   if (Array.isArray(patch.models) && patch.models.length > 0) out.models = patch.models
   if (isValidPromptPreset(patch.promptPreset)) out.promptPreset = patch.promptPreset
@@ -88,7 +91,7 @@ const SESSION_KEYS = new Set([
   'customPrompt',
 ])
 
-function createStore(log, onUpdate) {
+export function createStore(log, onUpdate) {
   let global = loadSettings()
   const sessions = new Map()
 
@@ -189,10 +192,12 @@ function createStore(log, onUpdate) {
  * 运行中的 activation 表：手动终止入口，DSH 卸载时统一清理。
  * killed 集合独立于 map，避免 dispose 已删除条目后 settle 回调误判为普通失败。
  */
-export function createRuns(log) {
+export function createRuns(log, options = {}) {
   const runs = new Map()
   const pending = new Map()
   const killed = new Set()
+  const disposing = new Map()
+  let disposed = false
   /** 刚结束的运行：供进度日志接口把 callId 映射回它自己的日志偏移窗口。 */
   const recent = new Map()
   const RECENT_LIMIT = 128
@@ -208,16 +213,129 @@ export function createRuns(log) {
     outcomeFile = undefined
   }
   const outcomes = createOutcomeStore({ file: outcomeFile, log })
+  let archiveFile
+  try {
+    archiveFile = join(stateDir(), 'multi-subagent-runs.json')
+  } catch {
+    archiveFile = undefined
+  }
+  const archive = options.archive ?? createRunArchive({ file: archiveFile, log })
+
+  /** 读取一次运行在实时日志中的过程事件：先按 runTag 过滤，再保留头尾窗口。 */
+  const captureRunEventData = (run) => {
+    const runTag = typeof run?.runTag === 'string' ? run.runTag : ''
+    const start = Number(run?.liveOffset)
+    if (runTag === '' || !Number.isFinite(start) || start < 0) return { events: [], eventsTruncated: false }
+    try {
+      const scoped = readLiveTail(liveLogPath(), Number.MAX_SAFE_INTEGER, {
+        maxBytes: 2 * 1024 * 1024,
+        offset: start,
+        runTag,
+        requireRunStart: true,
+      })
+      const filtered = scoped.events.map(stripRunTag)
+      // 按 runTag 过滤后再裁剪；起始 [启动] 丢失说明滚动已把本次运行前半段截掉。
+      const eventsTruncated =
+        (scoped.windowStart > 0 && filtered.length > 0 && scoped.runStartSeen !== true) ||
+        filtered.length > RUN_EVENT_LINES_MAX
+      const events = filtered.length > RUN_EVENT_LINES_MAX
+        ? [...filtered.slice(0, RUN_EVENT_HEAD_LINES), ...filtered.slice(-(RUN_EVENT_LINES_MAX - RUN_EVENT_HEAD_LINES))]
+        : filtered
+      return { events, eventsTruncated }
+    } catch {
+      return { events: [], eventsTruncated: false }
+    }
+  }
+  const captureRunEvents = (run) => captureRunEventData(run).events
+
+  const legacyDetail = (entry) => ({
+    ...entry,
+    permission: '',
+    model: '',
+    effort: '',
+    prompt: '',
+    reply: '',
+    startedAt: 0,
+    endedAt: Number.isFinite(entry.endedAt) ? entry.endedAt : 0,
+    events: [],
+    eventsTruncated: false,
+  })
+  const runSortTime = (run) => (Number(run?.startedAt) > 0 ? Number(run.startedAt) : Number(run?.endedAt) || 0)
+
+  const activeRunDetail = (run) => {
+    const eventData = captureRunEventData(run)
+    if (typeof run.prompt === 'string' && typeof run.promptPreview !== 'string') {
+      run.promptPreview = Array.from(sanitize(run.prompt.slice(0, 256 * 1024)).trim()).slice(0, 8000).join('')
+    }
+    return {
+    id: run.id,
+    sid: run.sid,
+    status: 'running',
+    title: run.title,
+    name: run.name,
+    engine: run.engine,
+    mode: run.mode,
+    ...(typeof run.conversationId === 'string' && run.conversationId !== '' ? { conversationId: run.conversationId } : {}),
+    permission: run.permission === 'allow' ? 'allow' : run.permission === 'reject' ? 'reject' : '',
+    model: typeof run.model === 'string' ? run.model : '',
+    effort: typeof run.effort === 'string' ? run.effort : '',
+    prompt: typeof run.promptPreview === 'string' ? run.promptPreview : '',
+    reply: '',
+    startedAt: Number.isFinite(run.startedAt) ? run.startedAt : 0,
+    endedAt: 0,
+    events: eventData.events,
+    eventsTruncated: eventData.eventsTruncated,
+    }
+  }
 
   const recordCanceled = (run) => {
     if (!run || typeof run.id !== 'string' || run.id === '') return
+    try {
+      const eventData = captureRunEventData(run)
+      archive.record({
+        id: run.id,
+        sid: run.sid,
+        status: 'canceled',
+        title: run.title,
+        name: run.name,
+        engine: run.engine,
+        mode: run.mode,
+        conversationId: typeof run.conversationId === 'string' ? run.conversationId : '',
+        permission: typeof run.permission === 'string' ? run.permission : '',
+        model: typeof run.model === 'string' ? run.model : '',
+        effort: typeof run.effort === 'string' ? run.effort : '',
+        prompt: typeof run.prompt === 'string' ? run.prompt : '',
+        startedAt: Number.isFinite(run.startedAt) ? run.startedAt : 0,
+        endedAt: Date.now(),
+        events: eventData.events,
+        eventsTruncated: eventData.eventsTruncated,
+      })
+    } catch (error) {
+      log?.warn?.(`写入已终止运行归档失败（忽略）：${sanitize(messageOf(error))}`)
+    }
     outcomes.finish(run.id, 'canceled', {
       sid: run.sid,
       title: run.title,
       name: run.name,
       engine: run.engine,
       mode: run.mode,
+      ...(typeof run.conversationId === 'string' && run.conversationId !== ''
+        ? { conversationId: run.conversationId }
+        : {}),
     })
+    // 取消结果随后到达时允许补填一次已产出的部分回复；不阻塞终止/卸载路径。
+    const activation = run?.activation
+    if (activation && activation.result !== undefined && typeof activation.result?.then === 'function') {
+      Promise.resolve(activation.result).then((settled) => {
+        const blocks = Array.isArray(settled?.output) ? settled.output : []
+        const text = blocks
+          .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+          .map((block) => block.text)
+          .join('\n\n')
+          .trim()
+        if (!disposed && text !== '') archive.fillReply?.(run.id, run.sid, text)
+      }).catch(() => {})
+    }
   }
 
   const remember = (run) => {
@@ -242,23 +360,42 @@ export function createRuns(log) {
     }
   }
 
-  const dispose = async (id) => {
-    const run = runs.get(id)
-    if (run === undefined) return false
-    killed.add(id)
+  /** 兜底结束会话运行：清理未启动成功的空记录并释放租约；不依赖 provider 是否及时结算 activation.result。 */
+  const settleRunConversation = async (run) => {
     try {
-      await run.activation?.dispose?.()
-    } catch (error) {
-      log?.warn?.(`终止运行失败：${messageOf(error)}`)
+      if (typeof run?.finishConversation === 'function') {
+        await run.finishConversation(run)
+      } else {
+        run?.releaseConversationLease?.()
+      }
+    } catch {
+      /* ignore */
     }
-    // 手动终止的终局已确定：在从 active 表移除前写入，下一次轮询不会空窗闪回灰横杠。
-    recordCanceled(run)
-    runs.delete(id)
-    remember(run)
-    // 不能在这里清 killed：delegate 的 await 恢复后还要 consumeKilled(id) 判断
-    // 「是手动终止还是真失败」，这里先删会让终止 100% 被当成失败、让主会话重做。
-    // killed 由 consumeKilled 消费；无人消费时也只是内存里一个字符串，随 remove 一起失联。
-    return true
+  }
+
+  const dispose = (id) => {
+    const inflight = disposing.get(id)
+    if (inflight !== undefined) return inflight
+    const run = runs.get(id)
+    if (run === undefined) return Promise.resolve(false)
+    const task = (async () => {
+      killed.add(id)
+      try {
+        await run.activation?.dispose?.()
+      } catch (error) {
+        log?.warn?.(`终止运行失败：${messageOf(error)}`)
+      }
+      await settleRunConversation(run)
+      // 手动终止的终局已确定：在从 active 表移除前写入，下一次轮询不会空窗闪回灰横杠。
+      recordCanceled(run)
+      runs.delete(id)
+      remember(run)
+      // 不能在这里清 killed：delegate 的 await 恢复后还要 consumeKilled(id) 判断
+      // 「是手动终止还是真失败」，这里先删会让终止 100% 被当成失败、让主会话重做。
+      return true
+    })()
+    disposing.set(id, task)
+    return task.finally(() => { disposing.delete(id) })
   }
 
   return {
@@ -305,7 +442,7 @@ export function createRuns(log) {
         id,
         name: activation?.name ?? id,
         activation,
-        startedAt: Date.now(),
+        startedAt: Number.isFinite(meta?.startedAt) && meta.startedAt > 0 ? meta.startedAt : Date.now(),
         sid: typeof sid === 'string' ? sid : '',
         callId: typeof callId === 'string' ? callId : '',
         title: typeof meta?.title === 'string' ? meta.title.trim() : '',
@@ -314,6 +451,19 @@ export function createRuns(log) {
         liveOffset: Number.isFinite(liveOffset) && liveOffset >= 0 ? liveOffset : -1,
         promptHead: typeof meta?.promptHead === 'string' ? meta.promptHead.trim() : '',
         runTag: typeof meta?.runTag === 'string' && /^[a-z0-9]{6,16}$/.test(meta.runTag) ? meta.runTag : '',
+        conversationId:
+          typeof meta?.conversationId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(meta.conversationId)
+            ? meta.conversationId
+            : '',
+        permission: meta?.permission === 'allow' ? 'allow' : meta?.permission === 'reject' ? 'reject' : '',
+        prompt: typeof meta?.prompt === 'string' ? meta.prompt : '',
+        model: typeof meta?.model === 'string' ? meta.model : '',
+        effort: typeof meta?.effort === 'string' ? meta.effort : '',
+        finishConversation: typeof meta?.finishConversation === 'function' ? meta.finishConversation : undefined,
+        finishConversationSync: typeof meta?.finishConversationSync === 'function' ? meta.finishConversationSync : undefined,
+        releaseConversationLease:
+          typeof meta?.releaseConversationLease === 'function' ? meta.releaseConversationLease : undefined,
+        conversationStrict: meta?.conversationStrict === true,
       })
       return id
     },
@@ -361,6 +511,7 @@ export function createRuns(log) {
         liveOffset: run.liveOffset,
         promptHead: run.promptHead,
         runTag: run.runTag,
+        conversationId: run.conversationId,
       }))
     },
     /**
@@ -371,14 +522,61 @@ export function createRuns(log) {
       if (typeof id !== 'string' || id === '') return false
       const run = runs.get(id)
       const source = run ?? {}
-      const accepted = outcomes.finish(id, status, {
-        sid: typeof meta.sid === 'string' ? meta.sid : source.sid,
+      const sid = typeof meta.sid === 'string' ? meta.sid : source.sid
+      const conversationId =
+        typeof meta.conversationId === 'string'
+          ? meta.conversationId
+          : typeof source.conversationId === 'string'
+            ? source.conversationId
+            : ''
+      const accepted = meta.archiveOnly === true ? true : outcomes.finish(id, status, {
+        sid,
         title: typeof meta.title === 'string' ? meta.title : source.title,
         name: typeof meta.name === 'string' ? meta.name : source.name,
         engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
         mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
+        conversationId,
         ...(meta.diagnosis && typeof meta.diagnosis === 'object' ? { diagnosis: meta.diagnosis } : {}),
       })
+      try {
+          const eventSource = {
+            ...source,
+            ...(typeof meta.runTag === 'string' && meta.runTag !== '' ? { runTag: meta.runTag } : {}),
+            ...(Number.isFinite(meta.liveOffset) && meta.liveOffset >= 0 ? { liveOffset: meta.liveOffset } : {}),
+          }
+          const captured = Array.isArray(meta.events)
+            ? { events: meta.events, eventsTruncated: meta.eventsTruncated === true }
+            : captureRunEventData(eventSource)
+          archive.record({
+            id,
+            sid,
+            status,
+            title: typeof meta.title === 'string' ? meta.title : source.title,
+            name: typeof meta.name === 'string' ? meta.name : source.name,
+            engine: typeof meta.engine === 'string' ? meta.engine : source.engine,
+            mode: typeof meta.mode === 'string' ? meta.mode : source.mode,
+            conversationId,
+            permission:
+              typeof meta.permission === 'string'
+                ? meta.permission
+                : typeof source.permission === 'string'
+                  ? source.permission
+                  : '',
+            model: typeof meta.model === 'string' ? meta.model : typeof source.model === 'string' ? source.model : '',
+            effort: typeof meta.effort === 'string' ? meta.effort : typeof source.effort === 'string' ? source.effort : '',
+            prompt: typeof meta.prompt === 'string' ? meta.prompt : typeof source.prompt === 'string' ? source.prompt : '',
+            reply: typeof meta.reply === 'string' ? meta.reply : '',
+            diagnosis: meta.diagnosis && typeof meta.diagnosis === 'object' ? meta.diagnosis : source.diagnosis,
+            startedAt:
+              Number.isFinite(source.startedAt) ? source.startedAt : Number.isFinite(meta.startedAt) ? meta.startedAt : 0,
+            endedAt: Date.now(),
+            events: captured.events,
+            eventsTruncated: captured.eventsTruncated,
+            ...(meta.archiveOnly === true ? { archiveOnly: true } : {}),
+          })
+      } catch (error) {
+          log?.warn?.(`写入外部子代理运行归档失败（忽略）：${sanitize(messageOf(error))}`)
+      }
       if (run !== undefined) {
         remember(run)
         runs.delete(id)
@@ -386,7 +584,60 @@ export function createRuns(log) {
       return accepted
     },
     listOutcomes(sid = '') {
-      return outcomes.list(sid)
+      const listed = outcomes.list(sid)
+      const merged = new Map(listed.map((entry) => [entry.id, { ...entry }]))
+      for (const summary of archive.listSummaries(typeof sid === 'string' ? sid : '')) {
+        const existing = merged.get(summary.id)
+        if (existing !== undefined) {
+          if (!existing.conversationId && summary.conversationId) existing.conversationId = summary.conversationId
+          if (!existing.diagnosis && summary.diagnosis) existing.diagnosis = summary.diagnosis
+          continue
+        }
+        if (summary.archiveOnly === true) continue
+        if (summary.status === 'running') continue
+        merged.set(summary.id, summary)
+      }
+      return [...merged.values()].sort((a, b) => (Number(b.endedAt) || 0) - (Number(a.endedAt) || 0)).slice(0, OUTCOMES_LIMIT)
+    },
+    /** 查看器接口：按 childId 定位运行并聚合同一 conversation_id 的归档/活跃运行。 */
+    archiveDetail({ sid, childId } = {}) {
+      if (typeof sid !== 'string' || sid === '' || typeof childId !== 'string' || childId === '') return undefined
+      const active = runs.get(childId)
+      const activeEntry = active !== undefined && active.sid === sid ? activeRunDetail(active) : undefined
+      const archived = archive.get(childId, sid)
+      const legacyOutcome = archived === undefined && activeEntry === undefined ? outcomes.get(childId) : undefined
+      const legacy = legacyOutcome !== undefined && legacyOutcome.sid === sid ? legacyDetail(legacyOutcome) : undefined
+      const base = archived ?? activeEntry ?? legacy
+      if (base === undefined) return undefined
+      const conversationId = typeof base.conversationId === 'string' ? base.conversationId : ''
+      const baseEngine = typeof base.engine === 'string' ? base.engine : ''
+      const sameEngine = (item) => {
+        const itemEngine = typeof item.engine === 'string' ? item.engine : ''
+        return baseEngine === '' || itemEngine === '' || itemEngine === baseEngine
+      }
+      const byId = new Map()
+      if (conversationId !== '') {
+        for (const item of archive.list({ sid, conversationId })) {
+          if (sameEngine(item)) byId.set(item.id, item)
+        }
+        for (const item of runs.values()) {
+          if (item.sid !== sid || item.conversationId !== conversationId) continue
+          if (!sameEngine(item)) continue
+          if (item.id === childId && activeEntry !== undefined) byId.set(item.id, activeEntry)
+          else byId.set(item.id, activeRunDetail(item))
+        }
+        for (const item of outcomes.list(sid)) {
+          if (!item || typeof item.id !== 'string' || item.id === '') continue
+          if (item.conversationId === conversationId && sameEngine(item) && !byId.has(item.id)) {
+            byId.set(item.id, legacyDetail(item))
+          }
+        }
+      }
+      if (!byId.has(base.id)) byId.set(base.id, base)
+      const detailRuns = [...byId.values()].sort(
+        (a, b) => runSortTime(a) - runSortTime(b) || (Number(a.endedAt) || 0) - (Number(b.endedAt) || 0),
+      )
+      return { sid, conversationId, runs: detailRuns }
     },
     consumeKilled(id) {
       if (typeof id !== 'string' || !killed.has(id)) return false
@@ -418,18 +669,38 @@ export function createRuns(log) {
       return { found: false }
     },
     clear() {
+      disposed = true
       for (const entry of pending.values()) entry.cancelled = true
       pending.clear()
+      const tasks = []
       for (const run of runs.values()) {
-        killed.add(run.id)
-        recordCanceled(run)
-        try {
-          void run.activation?.dispose?.()
-        } catch {
-          /* ignore */
+        if (disposing.has(run.id)) {
+          tasks.push(disposing.get(run.id))
+          continue
         }
+        killed.add(run.id)
+        tasks.push((async () => {
+          let disposal
+          try {
+            disposal = run.activation?.dispose?.()
+          } catch {
+            /* ignore */
+          }
+          if (disposal && typeof disposal.then === 'function') {
+            // 旧子进程真正退出后才释放租约，避免热重载后的新实例并发占用同一上游会话。
+            await Promise.resolve(disposal).catch(() => {})
+          }
+          try {
+            if (typeof run.finishConversationSync === 'function') run.finishConversationSync(run)
+            else run.releaseConversationLease?.(run)
+          } catch {
+            /* ignore */
+          }
+          recordCanceled(run)
+        })())
       }
       runs.clear()
+      return Promise.all(tasks)
     },
   }
 }
@@ -476,12 +747,26 @@ function createFileLog() {
   } catch {
     return () => {}
   }
+  let prepared = false
+  let chmodded = false
   return (line) => {
     try {
-      mkdirSync(dirname(target), { recursive: true })
-      appendFileSync(target, `${new Date().toISOString()} ${line}\n`, 'utf8')
+      if (!prepared) {
+        mkdirSync(dirname(target), { recursive: true })
+        prepared = true
+      }
+      appendFileSync(target, `${new Date().toISOString()} ${line}\n`, { encoding: 'utf8', mode: 0o600 })
+      if (!chmodded) {
+        try {
+          chmodSync(target, 0o600)
+          chmodded = true
+        } catch {
+          /* 既有文件可能由旧版本以 0644 创建；无法 chmod 时仍保留日志功能 */
+        }
+      }
     } catch {
       /* ignore */
+      prepared = false
     }
   }
 }
@@ -584,8 +869,10 @@ export function apply(ctx, config = {}) {
     if (typeof disposeTool === 'function') disposers.push(disposeTool)
     const disposeReply = ctx.tools.register(tools.replyTool)
     if (typeof disposeReply === 'function') disposers.push(disposeReply)
+    const disposeConversations = ctx.tools.register(tools.conversationsTool)
+    if (typeof disposeConversations === 'function') disposers.push(disposeConversations)
     toolState = 'ok'
-    log.info(`已注册 ${TOOL_NAME} / ${REPLY_TOOL_NAME} 工具`)
+    log.info(`已注册 ${TOOL_NAME} / ${REPLY_TOOL_NAME} / ${CONVERSATIONS_TOOL_NAME} 工具`)
   } catch (error) {
     toolState = `failed: ${messageOf(error)}`
     log.warn(`注册 ${TOOL_NAME} 工具失败：${messageOf(error)}`)
@@ -609,10 +896,16 @@ export function apply(ctx, config = {}) {
   try {
     // ext_subagent_reply 不随开关隐藏：关闭开关后仍可能有已启动的后台子代理提问，
     // 主 agent 必须能回答它，否则子代理会一直等到问答超时。
-    const disclosure = createDisclosure(ctx, { store, log, toolNames: [TOOL_NAME, STATUS_TOOL_NAME] })
+    const disclosure = createDisclosure(ctx, {
+      store,
+      log,
+      toolNames: [TOOL_NAME, STATUS_TOOL_NAME, CONVERSATIONS_TOOL_NAME],
+    })
     notifyState = (sid) => disclosure.resync(sid)
     disclosureState = 'ok'
-    log.info(`披露层已就绪：${TOOL_NAME} / ${STATUS_TOOL_NAME} 按会话开关决定是否进模型上下文；${REPLY_TOOL_NAME} 始终可用`)
+    log.info(
+      `披露层已就绪：${TOOL_NAME} / ${STATUS_TOOL_NAME} / ${CONVERSATIONS_TOOL_NAME} 按会话开关决定是否进模型上下文；${REPLY_TOOL_NAME} 始终可用`,
+    )
   } catch (error) {
     disclosureState = `failed: ${messageOf(error)}`
     log.warn(`披露层挂载失败（工具将始终可见）：${messageOf(error)}`)
@@ -653,8 +946,9 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     fileLog('SHUTDOWN disposing')
+    let clearing
     try {
-      runs.clear()
+      clearing = runs.clear()
     } catch {
       /* ignore */
     }
@@ -671,5 +965,6 @@ export function apply(ctx, config = {}) {
         /* ignore */
       }
     }
+    return clearing
   })
 }

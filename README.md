@@ -1,6 +1,6 @@
 # dsh-multi-subagent
 
-把本机 **Antigravity CLI（agy）/ OpenAI Codex CLI / Claude Code CLI** 接成 DSH 的外部子代理。输入框工具行左侧的图标随当前引擎切换；面板可设开关、引擎、权限、模型与思考强度、调用倾向。三个引擎共用 `ext_subagent`、`ext_subagent_status` 与 `ext_subagent_reply` 三个工具。
+把本机 **Antigravity CLI（agy）/ OpenAI Codex CLI / Claude Code CLI** 接成 DSH 的外部子代理。输入框工具行左侧的图标随当前引擎切换；面板可设开关、引擎、权限、模型与思考强度、调用倾向。三个引擎共用 `ext_subagent`、`ext_subagent_status`、`ext_subagent_conversations` 与 `ext_subagent_reply` 四个工具。
 
 要求 Node.js 20+、DSH `^0.4.0-rc.1`，随包安装兼容版本的 `@deepseek-ai/dsh-subagent-acp`。支持 Windows、macOS、Linux。
 
@@ -22,14 +22,16 @@
 | `codex` | Codex | `codex`（PATH）或 `MULTI_SUBAGENT_CODEX` / `ANTIGRAVITY_CODEX` | `codex exec --json` |
 | `claude` | Claude Code | `claude`（PATH）或 `MULTI_SUBAGENT_CLAUDE` / `ANTIGRAVITY_CLAUDE` | `claude -p --output-format stream-json` |
 
-三个引擎共用开关与权限设置；模型与思考强度按引擎分别记住（`model` 对应 Antigravity，`codexModel` / `codexEffort`、`claudeModel` / `claudeEffort` 分别对应另两个引擎）。
+三个引擎共用开关与权限设置；模型与思考强度按引擎分别记住（`model` 对应 Antigravity，`codexModel` / `codexEffort`、`claudeModel` / `claudeEffort` 分别对应另两个引擎）。每次 `ext_subagent` 调用还可以用 `model` / `permission` / `effort` 单次覆盖这些设置，单次值不写回设置，也不记入会话记录。
 
-- **权限**：面板为「仅审阅（`reject`）/ 文件操作（`allow`）」。
+- **权限**：面板为「仅审阅（`reject`）/ 不指定（`unspecified`）/ 文件操作（`allow`）」。
   - 新装默认 `enabled: true`、`permission: allow`（可直接改文件、执行命令，请谨慎使用）；显式保存的 `reject` / `enabled: false` 保持不变。
+  - `unspecified` 表示会话不预设权限，由每次 `ext_subagent` 的 `permission` 参数决定（`allow` 或 `reject`）；调用方也不传时按 `reject` 处理。
+  - `reject` 是硬上限：会话为仅审阅时，单次调用不能提升为 `allow`；会话为 `allow` 时，单次调用可降级为 `reject`。
   - `allow` 下 Antigravity 放行工具授权请求；Codex 使用 `--dangerously-bypass-approvals-and-sandbox`；Claude 使用 `--permission-mode bypassPermissions --dangerously-skip-permissions`。
   - `reject` 下 Antigravity 拒绝全部工具授权（只放行 `ask_main_agent`），Codex 用只读沙箱，Claude 用 `dontAsk` 且只允许 `ask_main_agent`。
   - 字段缺失时按新装默认；字段值非法（手改坏了）按 `reject`；设置文件损坏或不可读时回退为关闭 + `reject`。
-- **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID。
+- **模型**：Antigravity 来自 `agy models`；Codex 来自 `codex debug models`（含支持的思考强度）；Claude 合并 `~/.claude/settings.json` 与 DeepSeek `/models`，无数据时回退 `sonnet` / `opus` / `haiku`。面板可选「跟随默认」、列表内模型或手动模型 ID；手动 ID 以字母或数字开头，可含字母、数字、点、下划线、连字符、斜杠、冒号和 `@`（如第三方网关/Bedrock/Vertex 模型名），最长 200 字符。Antigravity 的思考强度已包含在模型名里（如 `gemini-4-carbon-high`）；Codex / Claude 的 `effort` 是独立参数。
 - **启动与进程清理**：三个 ACP 后端都用宿主 Node（`DSH_NODE_EXECUTABLE || process.execPath`，配合 `ELECTRON_RUN_AS_NODE=1`）启动 shim，不依赖子进程 `PATH` 里的 `node`。启动原生 CLI 时自动剔除 `ELECTRON_RUN_AS_NODE`。Windows 上查询模型、额度、运行都不弹控制台窗，终止进程树走 `taskkill /T /F`；macOS / Linux 以独立进程组启动子 CLI，终止时先发 `SIGTERM`，超时升级 `SIGKILL` 整组回收。
 - **CLI 入口发现**：新环境变量优先，其次 `PATH`，再查各平台常见目录。Windows 的 agy 还会回退 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe`；macOS / Linux 额外扫描 `/usr/local/bin`、`~/.local/bin`、pnpm / bun / volta 与 nvm / fnm 版本目录（macOS 另含 `/opt/homebrew/bin`、asdf / mise），并按 POSIX 可执行位校验，agy 另回退 `~/.gemini/bin/agy`。Codex 覆盖 win32 / darwin / linux × x64 / arm64 六种平台包，优先直连原生二进制；npm 全局包装缺平台二进制（半装坏掉）时跳过它，继续找并最后回退 `~/.codex/packages/app-server-daemon/releases/*/bin/codex(.exe)` 里可用的版本，全部找不到才回退 `codex.js`；Claude 原生二进制直连，npm 包装脚本（含 POSIX symlink 指向 `cli.js` / `cli-wrapper.cjs`）经宿主 Node 启动。宿主的当前会话覆盖文件会把已解析的绝对路径传给 shim，避免两边 `PATH` 不一致。
 - **额度显示**：Antigravity 走 `/quota`；Codex 官方账号走 app-server 的 `account/rateLimits/read`；Claude 官方账号读取 `~/.claude.json` 的 `cachedUsageUtilization`（过期、换号或窗口已重置时提示去 `/usage` 刷新）；指向 DeepSeek API 时显示该账户余额。API Key 按量计费不显示订阅窗口，第三方网关没有额度接口时显示中性提示。额度只用于显示；运行前的红点拦截只针对 Antigravity，不阻断 Codex / Claude。
@@ -38,14 +40,30 @@
 
 ## 工具
 
-- `ext_subagent(prompt, title, cwd?, fresh?, background?)`：把任务交给当前引擎的外部子代理。
+- `ext_subagent(prompt, title, cwd?, model?, permission?, effort?, fresh?, conversation_id?, background?)`：把任务交给当前引擎的外部子代理。
   - 默认等结果（PTC 脚本内调用始终等结果）；仅当 `background=true`、同会话已有任务在运行、或 prompt 开头有明确后台指令时转后台。后台结果由 DSH 完成通知送达。
-  - `fresh=true` 开新会话；省略则按「DSH 会话 + 引擎」续接上一次对话。
-  - `title` 必填，首选 ≤20 字任务短名，不加工具名前缀、引号，不照抄 prompt。
+  - 单次覆盖（不写回设置、不记入会话）：`model` 省略继承当前会话设置，`follow` 表示使用引擎默认；`effort` 仅 Codex / Claude 支持具体档位（Codex：`minimal` / `low` / `medium` / `high` / `xhigh` / `max`；Claude：`low` / `medium` / `high` / `xhigh` / `max`；Antigravity 只可省略或传 `follow`），省略继承会话设置，`follow` 表示引擎默认；`permission` 只能传 `allow` 或 `reject`，按上节规则受会话权限上限约束。非法值（含显式 `null`）直接返回 `INVALID_REQUEST`，不启动子代理也不创建会话记录。
+  - `fresh=true` 新建一个独立会话，保存为当前「DSH 会话 + 引擎」的新记录并返回新的稳定 `conversation_id`；省略 `fresh` 且不传 `conversation_id` 时，按「DSH 会话 + 引擎」续接默认（最近使用）会话，保持旧行为。默认指针与最近使用时间只在上游会话真正建立/加载成功后更新，因此启动或运行期失败不会劫持默认会话；未建立上游会话的空记录会被回滚。
+  - `conversation_id` 从 `ext_subagent_conversations` 的返回里取，用于精确续接某一条已保存会话（Antigravity 走 `session/load`，Codex/Claude 走各自 CLI 的 resume 参数）。ID 不存在、属于其他 DSH 会话/引擎、尚未建立上游会话，或正被另一个任务占用时直接报错，不会退回默认/latest，也不会新建。`conversation_id` 与 `fresh=true` 同时出现会报参数错误。
+  - 成功结果、阻塞中的提问结果、后台立即返回结果都会带 `conversation_id`，`summary` 末尾也附有可继续提示；失败结果若记录仍存在会保留 `conversation_id` 以便追踪，但不会提示「可继续此会话」。被回滚的空会话不再返回 ID。后台运行期间的 `ext_subagent_status` 与终态记录会保留该 ID；后台失败诊断通知也会附上仍存在的 ID。DSH 原生的后台完成通知只保证任务标题/名称，不会自动展开这个字段，需要时用列表工具或状态工具查。
+  - 同一个 `conversation_id` 同一时刻只允许一个运行：第二个并发调用返回 `CONVERSATION_BUSY`，不排队、不合并到同一上游会话。并行子任务应各自传 `fresh=true`（各自得到独立 ID），不要共用默认会话。
+  - `title` 必填，首选 ≤20 字任务短名，不加工具名前缀、引号，不照抄 prompt。新会话把它作为标题保存；续接已有会话时保留原标题。
   - 开关关闭时（新会话）工具从模型上下文隐藏；误调由 guard 拦下。`ext_subagent_reply` 始终可用，保证关闭开关后仍能回答已启动子代理的提问。
-- `ext_subagent_status(run?, lines?)`：只读查询本会话正在运行的任务（标题、引擎、耗时、工具次数、累计上下文用量、最近事件），只返回本会话；不启动、不终止、不改设置。
-- `ext_subagent_reply(questionId, answer)`：回答子代理通过 `ask_main_agent` 提出的问题。阻塞模式继续等待最终结果，后台模式送达即返回。
+- `ext_subagent_conversations(limit?)`：只读列出当前 DSH 会话 + 当前引擎已保存的外部子代理会话，按最近使用倒序返回 `conversation_id`、标题、创建/最近使用时间、是否默认、是否可续接；不返回其他 DSH 会话/引擎的记录，也不返回上游 `sessionId`。`limit` 默认 50、最大 200，结果同时给出 `total`/`limit`/`truncated`。每个注册表最多保留 200 条，创建新会话超出上限时淘汰最久未用且未被租用、非默认的记录。不启动子代理、不改变默认指针。
+- `ext_subagent_status(run?, lines?)`：只读查询本会话正在运行的任务（标题、引擎、耗时、工具次数、累计上下文用量、最近事件），只返回本会话；不启动、不终止、不改设置。`run` 可按 id、名称、标题、prompt 开头或 `conversation_id` 匹配。
+- `ext_subagent_reply(questionId, answer)`：回答子代理通过 `ask_main_agent` 提出的问题。阻塞模式继续等待最终结果，后台模式送达即返回；阻塞结果与后台已送达回执都会带 `conversation_id`。
 - 失败不会自动改跑本地模型；结果说明原因并交回主会话。
+
+### 多会话快速上手
+
+1. 第一件独立任务：`ext_subagent(prompt=..., title=..., fresh=true)`。从结果里记下 `conversation_id`（形如 `conv-<16 位十六进制>`），它是后续续接的稳定键。
+2. 并行跑多个独立任务：每次调用都传 `fresh=true`，各拿各的 `conversation_id`；注册表按记录分别保存，不会互相覆盖。
+3. 之后追问某一个：`ext_subagent(conversation_id=<上一步的 ID>, prompt=..., title=...)`；只精确续接这一条，其他会话记录不动。续接成功加载上游会话后，该会话成为当前默认（最近使用）会话；失败不会改默认。
+4. 不传 `conversation_id` 也不传 `fresh`：续接默认（最近使用）会话；这是旧版 `fresh=false` 的行为。
+5. 忘了 ID 或想确认有哪些会话：调用 `ext_subagent_conversations()`；它只列当前 DSH 会话和当前引擎的记录（默认最近 50 条，可用 `limit` 最多看 200 条）。默认会话不会因为调用列表而改变。
+6. 同一个 `conversation_id` 的调用在运行中时，再并发续接它会收到 `CONVERSATION_BUSY`；等它结束再调用，或对独立任务改用 `fresh=true`。
+
+这些会话记录是插件自己的注册表，不是 DSH 原生 continuable subagent；DSH 右侧「子智能体」仍把每次运行显示为独立的外部任务。
 
 ## 出错诊断
 
@@ -92,6 +110,8 @@
 | `PROCESS_EXIT` | CLI 非零退出且无更具体原因 | 否 | 终端直接运行 CLI 复现，查看实时/ACP 日志 |
 | `PREFLIGHT_BLOCKED` / `PROVIDER_UNREGISTERED` / `SUBAGENT_SERVICE_UNAVAILABLE` | 环境自检未通过、ACP 组件缺失、服务不可用 | 否 | 按 `fixes` 修复并重启 DSH |
 | `DISABLED` / `INVALID_REQUEST` | 会话未开启 / 参数无效 | 否 | 打开面板开关 / 修正调用 |
+| `CONVERSATION_NOT_FOUND` / `CONVERSATION_NOT_RESUMABLE` / `CONVERSATION_BUSY` | 会话 ID 不存在或不属于当前会话/引擎、尚无上游会话或续接失败、正被其他任务占用 | 否（BUSY 结束后可重试） | 用 `ext_subagent_conversations` 选可用 ID、等占用结束，或改传 `fresh=true` 新建 |
+| `CONVERSATION_STORE_ERROR` | 会话注册表读写/锁失败 | 是 | 检查 `$DSH_HOME/multi-subagent-sessions` 可写与磁盘空间后重试 |
 | `UNKNOWN_FAILURE` | 未识别原因 | 否 | 查看 `multi-subagent.log`、实时日志，终端复现 |
 
 `action` 给主 agent 一个稳定的处理方向（`login`、`fix-credentials`、`wait`、`change-model`、`install-cli`、`check-network`、`retry-or-split-task`、`inspect-logs` 等）；`retryable` 只表示「不改配置仅等待/重试可能成功」。
@@ -114,7 +134,9 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 - **同步与后台任务都会出现在右侧分栏**：后台任务由 DSH core 登记（`delivery: parent`，名称为引擎前缀 + ASCII slug + 随机后缀）；同步任务启动成功后由本插件按 v3 `subagent/catalog` schema 补写一条 external 记录。
 - 图标与后台任务一致：运行中旋转，完成绿色 ✓，失败红色 ×，取消灰色斜线圆。终态保存在 `multi-subagent-outcomes.json`（最近 300 条），DSH 重启后仍能显示；`/runs` 同时返回 `runs`、`outcomes` 与诊断。
 - 行尾「终止」按钮双击确认（第一次变红，第二次才调用 `/api/dsh-multi-subagent/runs` 的 kill）；移开、失焦或 4 秒无操作取消确认。同步任务被手动终止时工具返回 `ok: false, kind: 'cancelled'`，卡片显示「已取消」。
-- 外部条目在 DSH 原生 projection 里仍是 `inactive`；本插件只补充图标、终止按钮与终态，不改 DSH 安装文件（步骤头分类补丁除外，且仅 Windows 默认启用）。
+- **外部子代理只读查看器（A1）**：本插件的 external 条目在行尾提供「在右侧栏查看外部子代理会话」按钮（运行中同时保留「终止」）。点击后通过 DSH 公开的 `resources`、`sidebarRightTabs` 与 `sidebar.right.pane.tab` 扩展点，在原生右侧栏打开只读标签页；查看器按 `conversation_id` 聚合同一会话的多轮运行，展示每轮 prompt、回复、诊断、模型/权限/强度与归档过程日志，并提供「复制 conversation_id」「复制续接指令」「填入主输入框」（写入主会话草稿，由主模型用 `ext_subagent(conversation_id=...)` 续接，不在侧栏内直连 CLI）。运行中每 1.5 秒刷新，终态放慢到 8 秒，页面隐藏时暂停请求；填入前会检查输入框是否只读/阻塞、当前会话引擎是否一致，并避免重复追加同一续接指令。
+- 运行详情归档保存在 `multi-subagent-runs.json`（最近 300 条、整库约 400 万字符预算，按 `sid` 隔离并尽量保留每个会话至少 20 条；prompt/回复/过程日志先脱敏再截断，事件最多 200 行且保留头 20 + 尾 180 行）。读取失败或遇到更高版本文件时只做内存降级、不改写原文件；损坏文件在备份成功前绝不覆盖。`/runs` 的 outcomes 会透传 `conversationId` 并在缺失时由归档摘要补齐，供行尾按钮识别；旧 outcomes 无归档时查看器仍可显示基本元数据。查看器只读、不伪造本地 DSH Session、不改 DSH 安装文件。
+- 外部条目在 DSH 原生 projection 里仍是 `inactive`，DSH 原生整行点击仍不可用；本插件补充图标、终止/查看按钮、终态与右侧栏查看器，不改 DSH 安装文件（步骤头分类补丁除外，且仅 Windows 默认启用）。
 
 ## 子代理提问：ask_main_agent
 
@@ -127,7 +149,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 ## 调用倾向提示词
 
-面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 全部 / 自定义」。五档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`，全部档还提到 `ext_subagent_reply`），不会把 agy 规则写死到其他引擎。「全部」档除消息传递与后勤外把所有任务交给子代理，主模型只负责转达请求、补齐上下文与子代理需要的工具和信息。自定义档按原文注入；同一会话切引擎、改倾向会带「【规则更新】」重新注入，改模型/权限/刷新模型列表不重注。面板预览与注入正文来自同一份后端渲染结果（`GET /state` 的 `promptPresetsByEngine`）。
+面板「调用倾向」有「仅点名 / 保守 / 均衡（默认）/ 积极 / 全部 / 自定义」。五档预设按当前引擎渲染（`{title}` 为 Antigravity / Codex / Claude Code），始终点名真实工具 `ext_subagent`（必要时 `ext_subagent_status`，全部档还提到 `ext_subagent_reply`），不会把 agy 规则写死到其他引擎。「全部」档除消息传递与后勤外把所有任务交给子代理，主模型只负责转达请求、补齐上下文与子代理需要的工具和信息。自定义档按原文注入，不再追加权限段落（由自定义提示词自行负责权限说明）；五档预设末尾会说明当前权限状态：`allow` 明确可写并覆盖旧的只读限制，`reject` 明确不可提权，`unspecified` 明确写操作必须显式传 `permission="allow"`。同一会话切引擎、改倾向或改权限会带「【规则更新】」重新注入，改模型/刷新模型列表不重注。面板预览展示的是预设正文，实际注入时会按当前权限追加上述状态段。
 
 「均衡」档（0.6.4 起）带省额度约束：独立评审/验收、无关问题或一句话确认传 `fresh=true`；同一子代理会话最多连续续接 3 轮；同一改动只验收一次，小改动由主模型自检；审计、实现、验证拆开做，prompt 限住要读的文件与输出长度；长报告写文件、只回 ≤300 字摘要；探活、连通性检查与单次确认不委派。
 
@@ -152,9 +174,10 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 | 设置 | `multi-subagent.json` | 新文件缺失时读 `antigravity-subagent.json`；首次写入新文件 |
 | 欢迎已读 | `multi-subagent-welcome.json` | 缺失时读旧文件；启动时复制 |
 | 终态记录 | `multi-subagent-outcomes.json` | 缺失时复制旧文件 |
+| 运行详情归档（查看器） | `multi-subagent-runs.json`（最近 300 条、约 400 万字符预算，含 prompt/回复/诊断/模型权限/过程日志，先脱敏再截断；损坏原文件在备份成功前不覆盖，备份名为 `.corrupt-<timestamp>`；高版本或读取失败时只内存降级） | 无（旧运行见 outcomes 基本元数据） |
 | 自检记录 | `multi-subagent-preflight.json` | 缺失时复制旧文件（脚本号已递增，会重检一次） |
 | shim 运行时 | `multi-subagent-runtime/` | 每次启动重新展开所需文件 |
-| 会话续接 | `multi-subagent-sessions/<hash>.json`（每个「会话 + 引擎」一个文件） | 回退读 `antigravity-sessions.json` 对应键；删除写 `forgotten` 标记，不改写旧表 |
+| 会话续接/多会话注册表 | `multi-subagent-sessions/<hash>.json`（每个「会话 + 引擎」一个文件，内含多条 `conversation` 记录与默认指针；`leases/` 为运行中租约） | 旧单会话 `{ sessionId, at }` 文件读取时无损视为一条 `legacy-<hash>` 记录；仅在新文件不存在时回退读 `antigravity-sessions.json` 对应键；文件存在但损坏、不可读或版本更高时明确报错、不覆盖原文件；整份删除写 `forgotten` 标记，不改写旧表 |
 | 单次运行覆盖 | `multi-subagent-session-override.json`（60 秒有效，启动后即删） | 不迁移 |
 | 实时日志 | `multi-subagent-live.log`（可用 `MULTI_SUBAGENT_LIVE_LOG` 覆盖） | 旧日志不迁移 |
 | ACP 诊断日志 | `multi-subagent-acp.log`（`acpLog: true` 或 `MULTI_SUBAGENT_ACP_LOG=1`） | 不迁移 |
@@ -166,7 +189,7 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 **脱敏**：实时日志、ACP 日志、诊断证据、工具错误回传都会脱敏：环境变量式键名（`DEEPSEEK_API_KEY=`、`ANTHROPIC_AUTH_TOKEN=` 等）、Authorization/Cookie、URL 凭据与 query token、常见裸密钥（`sk-`、`ghp_`、`AIza`、JWT 等）和 PEM 私钥。裸 `key` 不再当敏感键，避免把 `invalid api key` 之类诊断文案误抹。日志按每次运行的随机 `runTag` 标注并在读取时精确过滤，跨会话不串读。
 
-**数据面**：`/api/dsh-multi-subagent/state`、`/runs`、`/events`、`/quota`、`/models`、`/welcome`，以及问询 MCP 端点 `/api/dsh-multi-subagent/mcp`。HTTP 校验环回地址、`Host`、`Origin` / `Referer` 同端口与 JSON Content-Type；`/runs` 不带 `sid` 时返回全部会话的运行供右侧全局分栏使用，终止请求仍按 `sid` 校验归属；`/events` 必须带 `callId` 且只返回该次运行在日志里的偏移窗口；`/state` 不返回其他会话的 `usage`。
+**数据面**：`/api/dsh-multi-subagent/state`、`/runs`、`/archive`、`/events`、`/quota`、`/models`、`/welcome`，以及问询 MCP 端点 `/api/dsh-multi-subagent/mcp`。HTTP 校验环回地址、`Host`、`Origin` / `Referer` 同端口与 JSON Content-Type；`/runs` 不带 `sid` 时返回全部会话的运行供右侧全局分栏使用，终止请求仍按 `sid` 校验归属；`/archive` 必须带 `sid` 与 `childId`，只返回该 DSH 会话的归档/活跃运行聚合；`/events` 必须带 `callId` 且只返回该次运行在日志里的偏移窗口；`/state` 不返回其他会话的 `usage`。
 
 **用量统计**：运行卡片、`ext_subagent_status` 与 `usage.tokens` 统计一次运行里各步 `[用量]` 之和（近似各步送进模型的上下文总量），不再只取最后一条。实时日志里每行 `[用量] N / size` 仍是该步的上下文占用，不是单次账单；累加值也不等于计费 token。插件显示与累计的 `usage.tokens` 是上下文处理量的近似，不是费用。升级到 0.6.4 之前已累计的 `usage.tokens` 仍是旧口径（每轮末次上下文），未回溯换算；升级后的增量按新口径累加。
 
@@ -186,7 +209,11 @@ plugin_manager(action="install_bundle", target="dsh-multi-subagent")
 
 ## 已知限制
 
-- 外部子代理会话按「DSH 会话 + 当前引擎」续接；`fresh=true` 开新会话。除 `ask_main_agent` → `ext_subagent_reply` 外，单次运行进行中不能追加任意消息。
+- 外部子代理会话按「DSH 会话 + 当前引擎」分别保存多条记录与默认（最近使用）指针；`fresh=true` 新建独立会话，指定 `conversation_id` 精确续接，二者都省略时续接默认会话。默认指针与最近使用时间在会话真正建立/加载成功后才更新；启动/运行期失败会回滚空 fresh 记录、不劫持默认。旧单会话文件与 `antigravity-sessions.json` 映射自动兼容为一条旧版记录（成功续接后迁移到新结构）。
+- 同一个 `conversation_id` 同一时刻只允许一个运行；并发续接返回 `CONVERSATION_BUSY`，不会串话。续接旧会话成功后把它设为默认（最近使用）；列表与状态工具不改变默认。每个注册表最多保留 200 条，超出时淘汰最久未用且未租用、非默认的会话。
+- 注册表跨进程目录锁：宿主侧异步等待、shim 侧短同步等待；同机持锁进程死亡会立即回收，存活 PID 持锁超过 60 秒也按陈旧锁回收（防止 PID 复用永久锁死）；跨机/无 owner 的 15 秒陈旧锁会被回收。运行租约带 60 秒心跳、5 分钟无心跳可回收；释放租约在注册表锁内校验 token。共享 `$DSH_HOME` 的跨主机场景仍应避免并发操作同一注册表。
+- 这些会话记录是插件自己的持久化与续接机制，不是 DSH 原生 continuable subagent；DSH 原生后台完成通知只带任务标题/名称，不保证带 `conversation_id`（同步/后台立即结果、`ext_subagent_status`、列表工具与终态记录会带）。
+- 除 `ask_main_agent` → `ext_subagent_reply` 外，单次运行进行中不能追加任意消息。
 - 运行中卡片的引擎从 `/runs` 按 `callId` 获取，结果阶段从工具结果 metadata 获取。
 - Windows 上 agy 的终端沙箱受系统限制；`allow` 模式下子代理的写/执行没有额外沙箱兜底，权限请谨慎设置。
 - Codex / Claude CLI 需要各自已登录，可从 `PATH` 或平台常见安装目录找到（或通过 `MULTI_SUBAGENT_*` 环境变量覆盖入口）。

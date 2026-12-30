@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Multi-Engine Subagent",
-    "description": "Drives local Antigravity, Codex, and Claude Code CLIs as DSH external subagents. The composer icon follows the selected engine; controls the switch, tool permission, model, and engine-aware delegation tendency (with a custom injected prompt); supports per-session resume and hands the task back with the reason on failure."
+    "description": "Drives local Antigravity, Codex, and Claude Code CLIs as DSH external subagents. The composer icon follows the selected engine; controls the switch, tool permission, model, and engine-aware delegation tendency (with a custom injected prompt); supports saving multiple subagent conversations and resuming each by conversation_id, and hands the task back with the reason on failure."
   }
 }

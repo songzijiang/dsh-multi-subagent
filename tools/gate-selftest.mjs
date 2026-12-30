@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 
 import { createDisclosure } from '../lib/gate.mjs'
-import { REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from '../lib/identity.mjs'
+import { CONVERSATIONS_TOOL_NAME, REPLY_TOOL_NAME, STATUS_TOOL_NAME, TOOL_NAME } from '../lib/identity.mjs'
 
 let failures = 0
 function check(name, body) {
@@ -117,7 +117,7 @@ await (async () => {
   const disclosure = createDisclosure(h.ctx, {
     store: h.store,
     log: {},
-    toolNames: [TOOL_NAME, STATUS_TOOL_NAME],
+    toolNames: [TOOL_NAME, STATUS_TOOL_NAME, CONVERSATIONS_TOOL_NAME],
   })
   assert.ok(h.guard, 'guard 应已挂载')
   const agent1 = h.makeAgent('sid-1')
@@ -130,18 +130,20 @@ await (async () => {
   assert.equal(pre1.result.messages.length, 2, '首次进入应注入调用规则')
   assert.match(pre1.result.messages[1].content[0].text, new RegExp(TOOL_NAME))
 
-  check('关闭开关：只隐藏 ext_subagent 与状态工具，不隐藏也不拦截 ext_subagent_reply', () => {
+  check('关闭开关：只隐藏 ext_subagent、状态与列表工具，不隐藏也不拦截 ext_subagent_reply', () => {
     h.state.set('sid-1', { enabled: false, engine: 'antigravity', permission: 'allow', promptPreset: 'balanced', customPrompt: '' })
     disclosure.resync('sid-1')
     assert.ok(h.denied.length >= 1)
     const allDenied = h.denied.flat()
     assert.ok(allDenied.includes(TOOL_NAME))
     assert.ok(allDenied.includes(STATUS_TOOL_NAME))
+    assert.ok(allDenied.includes(CONVERSATIONS_TOOL_NAME))
     assert.ok(!allDenied.includes(REPLY_TOOL_NAME), '回复工具不能随开关隐藏')
     const disabledAgent = h.makeAgent('sid-1')
     assert.equal(h.guard({ name: TOOL_NAME, agent: disabledAgent }), '外部子代理在当前会话未开启，这个工具不可用。请直接在主会话里完成任务，不要重试本工具。')
     assert.equal(h.guard({ name: REPLY_TOOL_NAME, agent: disabledAgent }), undefined, '开关关闭后仍必须能回答运行中子代理的提问')
     assert.equal(h.guard({ name: STATUS_TOOL_NAME, agent: disabledAgent }) !== undefined, true)
+    assert.equal(h.guard({ name: CONVERSATIONS_TOOL_NAME, agent: disabledAgent }) !== undefined, true)
   })
 
   await (async () => {
